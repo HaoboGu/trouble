@@ -226,20 +226,21 @@ impl AesCmac {
         self
     }
 
+    /// MAC of the concatenated `parts` under `k`; never inlined, so only this frame ever holds the CMAC state.
+    #[inline(never)]
+    fn mac(k: &Key, parts: &[&[u8]]) -> u128 {
+        let mut m = Self::new(k);
+        for part in parts {
+            m.update(part);
+        }
+        m.finalize()
+    }
+
     /// Computes the final MAC value.
     #[inline(always)]
     #[must_use]
     pub fn finalize(self) -> u128 {
         u128::from_be_bytes(self.0.finalize())
-    }
-
-    /// Computes the final MAC value for use as a future key and resets the
-    /// state.
-    #[inline(always)]
-    pub(super) fn finalize_key(&mut self) -> Key {
-        let k = Key(self.0.clone().finalize());
-        self.0.reset();
-        k
     }
 }
 
@@ -307,14 +308,17 @@ impl MacKey {
     /// ([Vol 3] Part H, Section 2.2.8).
     #[inline]
     pub fn f6(&self, n1: Nonce, n2: Nonce, r: u128, io_cap: IoCap, a1: Address, a2: Address) -> Check {
-        let mut m = AesCmac::new(&self.0);
-        m.update(n1.0.to_be_bytes())
-            .update(n2.0.to_be_bytes())
-            .update(r.to_be_bytes())
-            .update(io_cap.0)
-            .update(a1.to_bytes())
-            .update(a2.to_bytes());
-        Check(m.finalize())
+        Check(AesCmac::mac(
+            &self.0,
+            &[
+                &n1.0.to_be_bytes(),
+                &n2.0.to_be_bytes(),
+                &r.to_be_bytes(),
+                &io_cap.0,
+                &a1.to_bytes(),
+                &a2.to_bytes(),
+            ],
+        ))
     }
 }
 
@@ -345,21 +349,22 @@ impl Nonce {
     /// ([Vol 3] Part H, Section 2.2.6).
     #[inline]
     pub fn f4(&self, u: &PublicKeyX, v: &PublicKeyX, z: u8) -> Confirm {
-        let mut m = AesCmac::new(&Key::new(self.0));
-        m.update(u.as_be_bytes()).update(v.as_be_bytes()).update([z]);
-        Confirm(m.finalize())
+        Confirm(AesCmac::mac(
+            &Key::new(self.0),
+            &[u.as_be_bytes(), v.as_be_bytes(), &[z]],
+        ))
     }
 
     /// Generates LE Secure Connections numeric comparison value
     /// ([Vol 3] Part H, Section 2.2.9).
     #[inline]
     pub fn g2(&self, pkax: &PublicKeyX, pkbx: &PublicKeyX, nb: &Self) -> NumCompare {
-        let mut m = AesCmac::new(&Key::new(self.0));
-        m.update(pkax.as_be_bytes())
-            .update(pkbx.as_be_bytes())
-            .update(nb.0.to_be_bytes());
+        let mac = AesCmac::mac(
+            &Key::new(self.0),
+            &[pkax.as_be_bytes(), pkbx.as_be_bytes(), &nb.0.to_be_bytes()],
+        );
         #[allow(clippy::cast_possible_truncation)]
-        NumCompare(m.finalize() as u32 % 1_000_000)
+        NumCompare(mac as u32 % 1_000_000)
     }
 }
 
@@ -544,22 +549,14 @@ impl DHKey {
     /// ([Vol 3] Part H, Section 2.2.7).
     #[inline]
     pub fn f5(&self, n1: Nonce, n2: Nonce, a1: Address, a2: Address) -> (MacKey, LongTermKey) {
-        let n1 = n1.0.to_be_bytes();
-        let n2 = n2.0.to_be_bytes();
-        let half = |m: &mut AesCmac, counter: u8| {
-            m.update([counter])
-                .update(b"btle")
-                .update(n1)
-                .update(n2)
-                .update(a1.to_bytes())
-                .update(a2.to_bytes())
-                .update(256_u16.to_be_bytes())
-                .finalize_key()
-        };
-        let mut m = AesCmac::new(&Key::new(0x6C88_8391_AAF5_A538_6037_0BDB_5A60_83BE));
-        m.update(self.0);
-        let mut m = AesCmac::new(&m.finalize_key());
-        (MacKey(half(&mut m, 0)), LongTermKey(u128::from(&half(&mut m, 1))))
+        let t = Key::new(AesCmac::mac(
+            &Key::new(0x6C88_8391_AAF5_A538_6037_0BDB_5A60_83BE),
+            &[&self.0],
+        ));
+        let (n1, n2) = (n1.0.to_be_bytes(), n2.0.to_be_bytes());
+        let (a1, a2) = (a1.to_bytes(), a2.to_bytes());
+        let half = |counter: u8| AesCmac::mac(&t, &[&[counter], b"btle", &n1, &n2, &a1, &a2, &256_u16.to_be_bytes()]);
+        (MacKey(Key::new(half(0))), LongTermKey(half(1)))
     }
 }
 
