@@ -209,8 +209,6 @@ struct Inner {
 struct SmpCommand<'a> {
     command: Command,
     payload: &'a [u8],
-    handle: ConnHandle,
-    peer_identity: Identity,
 }
 
 impl Inner {
@@ -258,24 +256,15 @@ impl Inner {
         sm.filter(|sm| sm.peer_address() == expected)
     }
 
-    fn handle_peripheral<P: PacketPool>(
-        &mut self,
-        bonds: &mut VecView<BondInformation>,
-        events: &Channel<NoopRawMutex, SecurityEventData, 3>,
-        cmd: &SmpCommand<'_>,
-        connections: &ConnectionManager<'_, P>,
-        storage: &ConnectionStorage<P::Packet>,
-    ) -> Result<(), Error> {
-        let SmpCommand {
-            command,
-            payload,
-            handle,
-            peer_identity,
-        } = *cmd;
-        if command == Command::PairingRequest && storage.pairing_disabled {
+    /// Maximum SMP payload size across all defined commands (`PairingPublicKey`).
+    const MAX_SMP_PAYLOAD_SIZE: usize = 64;
+
+    #[inline(never)]
+    fn prepare_peripheral<P>(&mut self, payload: &[u8], storage: &ConnectionStorage<P>) -> Result<(), Error> {
+        if storage.pairing_disabled {
             return Err(Error::Security(Reason::PairingNotSupported));
         }
-        if self.is_idle() && command == Command::PairingRequest {
+        if self.is_idle() {
             let local_address = self.connection_local_address(storage)?;
             let peer_address = Self::connection_peer_address(storage);
             let local_io = self.io_capabilities;
@@ -284,8 +273,7 @@ impl Inner {
             {
                 // Check if peer supports SC by peeking at PairingRequest AuthReq byte,
                 // or if peer requests a key size smaller than LESC requires
-                let use_legacy = command == Command::PairingRequest
-                    && payload.len() >= 4
+                let use_legacy = payload.len() >= 4
                     && (!AuthReq::from(payload[2]).secure_connection()
                         || payload[3] < crate::security_manager::constants::ENCRYPTION_KEY_SIZE_128_BITS);
 
@@ -311,8 +299,7 @@ impl Inner {
         // Check if we need to switch from LESC to legacy peripheral
         // when receiving a PairingRequest without SC flag or with insufficient key size
         #[cfg(feature = "legacy-pairing")]
-        if command == Command::PairingRequest
-            && payload.len() >= 4
+        if payload.len() >= 4
             && (!AuthReq::from(payload[2]).secure_connection()
                 || payload[3] < crate::security_manager::constants::ENCRYPTION_KEY_SIZE_128_BITS)
             && self.pairing_sm.as_ref().is_some_and(|sm| {
@@ -329,6 +316,21 @@ impl Inner {
                 self.pairing_sm = Some(old.switch_to_legacy_peripheral()?);
             }
         }
+        Ok(())
+    }
+
+    fn handle_peripheral<P: PacketPool>(
+        &mut self,
+        bonds: &mut VecView<BondInformation>,
+        events: &Channel<NoopRawMutex, SecurityEventData, 3>,
+        cmd: &SmpCommand<'_>,
+        connections: &ConnectionManager<'_, P>,
+        storage: &ConnectionStorage<P::Packet>,
+    ) -> Result<(), Error> {
+        let SmpCommand { command, payload } = *cmd;
+        if command == Command::PairingRequest {
+            self.prepare_peripheral(payload, storage)?;
+        }
 
         let Some(pairing_sm) = Self::pairing_sm_for(self.pairing_sm.as_mut(), storage) else {
             return Err(Error::InvalidState);
@@ -344,30 +346,21 @@ impl Inner {
             secret_key: &self.secret_key,
             public_key: &self.public_key,
             passkey: self.passkey,
-            conn_handle: handle,
             connections,
             storage,
-            peer_identity,
             state: &self.state,
         };
         pairing_sm.handle_l2cap_command(command, payload, &mut ops)
     }
 
     #[cfg(feature = "central")]
-    fn handle_central<P: PacketPool>(
+    #[inline(never)]
+    fn prepare_central<P>(
         &mut self,
-        bonds: &mut VecView<BondInformation>,
-        events: &Channel<NoopRawMutex, SecurityEventData, 3>,
-        cmd: &SmpCommand<'_>,
-        connections: &ConnectionManager<'_, P>,
-        storage: &ConnectionStorage<P::Packet>,
+        command: Command,
+        payload: &[u8],
+        storage: &ConnectionStorage<P>,
     ) -> Result<(), Error> {
-        let SmpCommand {
-            command,
-            payload,
-            handle,
-            peer_identity,
-        } = *cmd;
         if self.is_idle() && command == Command::SecurityRequest {
             self.pairing_sm = Some(Pairing::new_central(
                 self.connection_local_address(storage)?,
@@ -398,6 +391,24 @@ impl Inner {
                 self.pairing_sm = Some(old.switch_to_legacy_central()?);
             }
         }
+        Ok(())
+    }
+
+    #[cfg(feature = "central")]
+    fn handle_central<P: PacketPool>(
+        &mut self,
+        bonds: &mut VecView<BondInformation>,
+        events: &Channel<NoopRawMutex, SecurityEventData, 3>,
+        cmd: &SmpCommand<'_>,
+        connections: &ConnectionManager<'_, P>,
+        storage: &ConnectionStorage<P::Packet>,
+    ) -> Result<(), Error> {
+        let SmpCommand { command, payload } = *cmd;
+        if command == Command::SecurityRequest
+            || (cfg!(feature = "legacy-pairing") && command == Command::PairingResponse)
+        {
+            self.prepare_central(command, payload, storage)?;
+        }
 
         let Some(pairing_sm) = Self::pairing_sm_for(self.pairing_sm.as_mut(), storage) else {
             return Err(Error::InvalidState);
@@ -413,10 +424,8 @@ impl Inner {
             secret_key: &self.secret_key,
             public_key: &self.public_key,
             passkey: self.passkey,
-            conn_handle: handle,
             connections,
             storage,
-            peer_identity,
             state: &self.state,
         };
         pairing_sm.handle_l2cap_command(command, payload, &mut ops)
@@ -437,8 +446,6 @@ impl Inner {
                 secret_key: &self.secret_key,
                 public_key: &self.public_key,
                 passkey: self.passkey,
-                peer_identity: storage.peer_identity,
-                conn_handle: storage.handle,
                 connections,
                 storage,
                 state: &self.state,
@@ -470,10 +477,8 @@ impl Inner {
                 secret_key: &self.secret_key,
                 public_key: &self.public_key,
                 passkey: self.passkey,
-                peer_identity: storage.peer_identity,
                 connections,
                 storage,
-                conn_handle: storage.handle,
                 state: &self.state,
             };
             let res = sm.handle_event(pairing::Event::LinkEncryptedResult(encrypted), &mut ops);
@@ -553,10 +558,8 @@ impl Inner {
                     secret_key: &self.secret_key,
                     public_key: &self.public_key,
                     passkey: self.passkey,
-                    peer_identity: storage.peer_identity,
                     connections,
                     storage,
-                    conn_handle: storage.handle,
                     state: &self.state,
                 },
             );
@@ -589,8 +592,6 @@ impl Inner {
             }
         }
 
-        let handle = storage.handle;
-        let peer_identity = storage.peer_identity;
         let local_address = self.connection_local_address(storage)?;
         let peer_address = Self::connection_peer_address(storage);
         let local_io = self.io_capabilities;
@@ -600,10 +601,8 @@ impl Inner {
             secret_key: &self.secret_key,
             public_key: &self.public_key,
             passkey: self.passkey,
-            conn_handle: handle,
             connections,
             storage,
-            peer_identity,
             state: &self.state,
         };
         self.pairing_sm = Some(match role {
@@ -812,19 +811,17 @@ impl<'d> SecurityManager<'d> {
         self.bonds.borrow().get(index).map(|b| b.identity)
     }
 
-    fn parse_smp_command<P: PacketPool>(pdu: Pdu<P::Packet>) -> Result<(Command, [u8; 72], usize), Error> {
-        let mut buffer = [0u8; 72];
-        let size = {
-            let size = pdu.len().min(buffer.len());
-            buffer[..size].copy_from_slice(&pdu.as_ref()[..size]);
-            size
-        };
-        if size < 2 {
-            error!("[security manager] Payload size too small {}", size);
+    fn parse_smp_command<P: PacketPool>(
+        pdu: Pdu<P::Packet>,
+        payload_buf: &mut [u8; Inner::MAX_SMP_PAYLOAD_SIZE],
+    ) -> Result<(Command, usize), Error> {
+        let bytes = pdu.as_ref();
+        if bytes.len() < 2 {
+            error!("[security manager] Payload size too small {}", bytes.len());
             return Err(Error::Security(Reason::InvalidParameters));
         }
-        let payload_len = size - 1;
-        let command = match Command::try_from(buffer[0]) {
+        let payload_len = bytes.len() - 1;
+        let command = match Command::try_from(bytes[0]) {
             Ok(command) => {
                 if usize::from(command.payload_size()) != payload_len {
                     error!("[security manager] Payload size mismatch for command {}", command);
@@ -834,48 +831,10 @@ impl<'d> SecurityManager<'d> {
             }
             Err(_) => return Err(Error::Security(Reason::CommandNotSupported)),
         };
-        Ok((command, buffer, size))
-    }
-
-    fn handle_peripheral<P: PacketPool>(
-        &self,
-        pdu: Pdu<P::Packet>,
-        connections: &ConnectionManager<'_, P>,
-        storage: &ConnectionStorage<P::Packet>,
-    ) -> Result<(), Error> {
-        let (command, buffer, size) = Self::parse_smp_command::<P>(pdu)?;
-        let cmd = SmpCommand {
-            command,
-            payload: &buffer[1..size],
-            handle: storage.handle,
-            peer_identity: storage.peer_identity,
-        };
-        self.inner.borrow_mut().handle_peripheral(
-            &mut self.bonds.borrow_mut(),
-            &self.events,
-            &cmd,
-            connections,
-            storage,
-        )
-    }
-
-    #[cfg(feature = "central")]
-    fn handle_central<P: PacketPool>(
-        &self,
-        pdu: Pdu<P::Packet>,
-        connections: &ConnectionManager<'_, P>,
-        storage: &ConnectionStorage<P::Packet>,
-    ) -> Result<(), Error> {
-        let (command, buffer, size) = Self::parse_smp_command::<P>(pdu)?;
-        let cmd = SmpCommand {
-            command,
-            payload: &buffer[1..size],
-            handle: storage.handle,
-            peer_identity: storage.peer_identity,
-        };
-        self.inner
-            .borrow_mut()
-            .handle_central(&mut self.bonds.borrow_mut(), &self.events, &cmd, connections, storage)
+        payload_buf[..payload_len].copy_from_slice(&bytes[1..]);
+        // `pdu` is dropped on return, freeing the pooled packet before pairing
+        // allocates a response packet.
+        Ok((command, payload_len))
     }
 
     /// Handle packet
@@ -886,13 +845,37 @@ impl<'d> SecurityManager<'d> {
         storage: &ConnectionStorage<P::Packet>,
     ) -> Result<(), Error> {
         let role = storage.role;
-
-        let result = match role {
-            #[cfg(feature = "central")]
-            bt_hci::param::LeConnRole::Central => self.handle_central(pdu, connections, storage),
-            _ => self.handle_peripheral(pdu, connections, storage),
+        let mut payload_buf = [0u8; Inner::MAX_SMP_PAYLOAD_SIZE];
+        let result = match Self::parse_smp_command::<P>(pdu, &mut payload_buf) {
+            Ok((command, payload_len)) => {
+                let cmd = SmpCommand {
+                    command,
+                    payload: &payload_buf[..payload_len],
+                };
+                let mut inner = self.inner.borrow_mut();
+                let mut bonds = self.bonds.borrow_mut();
+                match role {
+                    #[cfg(feature = "central")]
+                    bt_hci::param::LeConnRole::Central => {
+                        inner.handle_central(&mut bonds, &self.events, &cmd, connections, storage)
+                    }
+                    _ => inner.handle_peripheral(&mut bonds, &self.events, &cmd, connections, storage),
+                }
+            }
+            Err(e) => Err(e),
         };
 
+        self.finish_l2cap_command(&result, connections, storage);
+        result
+    }
+
+    #[inline(never)]
+    fn finish_l2cap_command<P: PacketPool>(
+        &self,
+        result: &Result<(), Error>,
+        connections: &ConnectionManager<P>,
+        storage: &ConnectionStorage<P::Packet>,
+    ) {
         {
             let mut inner = self.inner.borrow_mut();
             if inner.is_idle() {
@@ -907,13 +890,13 @@ impl<'d> SecurityManager<'d> {
         }
 
         if result.is_err() {
-            if let Err(e) = self.handle_security_error(connections, storage, &result) {
+            if let Err(e) = self.handle_security_error(connections, storage, result) {
                 error!("[security manager] Failed sending pairing failed message! {:?}", e);
             }
         }
-        result
     }
 
+    #[inline(never)]
     fn handle_security_error<P: PacketPool>(
         &self,
         connections: &ConnectionManager<P>,
@@ -1016,6 +999,7 @@ impl<'d> SecurityManager<'d> {
     }
 
     /// Handle recevied events from HCI
+    #[inline(never)]
     pub(crate) fn handle_hci_event<P: PacketPool>(
         &self,
         event: EventPacket,
@@ -1177,8 +1161,6 @@ struct PairingOpsImpl<'sm, 'cm, 'cm2, 'cs, P: PacketPool> {
     passkey: Option<u32>,
     connections: &'cm ConnectionManager<'cm2, P>,
     storage: &'cs ConnectionStorage<P::Packet>,
-    conn_handle: ConnHandle,
-    peer_identity: Identity,
     state: &'sm SecurityManagerData,
 }
 
@@ -1186,7 +1168,7 @@ impl<'sm, 'cm, 'cm2, 'cs, P: PacketPool> PairingOps<P> for PairingOpsImpl<'sm, '
     fn try_send_packet(&mut self, packet: TxPacket<P>) -> Result<(), Error> {
         let len = packet.total_size();
         trace!("[security manager] Send {} {}", packet.command, len);
-        self.connections.try_outbound(self.conn_handle, packet.into_pdu())?;
+        self.connections.try_outbound(self.storage.handle, packet.into_pdu())?;
         let _ = self.events.try_send(SecurityEventData::TimerChange);
         Ok(())
     }
@@ -1196,7 +1178,7 @@ impl<'sm, 'cm, 'cm2, 'cs, P: PacketPool> PairingOps<P> for PairingOpsImpl<'sm, '
         if bond.identity.irk.is_some() {
             let _ = self
                 .events
-                .try_send(SecurityEventData::BondAdded(self.conn_handle, bond.identity));
+                .try_send(SecurityEventData::BondAdded(self.storage.handle, bond.identity));
         }
         Ok(())
     }
@@ -1204,7 +1186,7 @@ impl<'sm, 'cm, 'cm2, 'cs, P: PacketPool> PairingOps<P> for PairingOpsImpl<'sm, '
     fn find_bond(&self) -> Option<BondInformation> {
         self.bonds
             .iter()
-            .find(|x| x.identity.match_identity(&self.peer_identity))
+            .find(|x| x.identity.match_identity(&self.storage.peer_identity))
             .cloned()
     }
 
@@ -1217,10 +1199,10 @@ impl<'sm, 'cm, 'cm2, 'cs, P: PacketPool> PairingOps<P> for PairingOpsImpl<'sm, '
         #[cfg(feature = "legacy-pairing")] rand: [u8; 8],
         #[cfg(feature = "legacy-pairing")] encryption_key_len: u8,
     ) -> Result<BondInformation, Error> {
-        info!("Enabling encryption for {:?}", self.peer_identity.addr);
+        info!("Enabling encryption for {:?}", self.storage.peer_identity.addr);
         let bond_info = BondInformation {
             ltk: *ltk,
-            identity: self.peer_identity,
+            identity: self.storage.peer_identity,
             is_bonded,
             security_level,
             #[cfg(feature = "legacy-pairing")]
@@ -1232,7 +1214,10 @@ impl<'sm, 'cm, 'cm2, 'cs, P: PacketPool> PairingOps<P> for PairingOpsImpl<'sm, '
         };
         self.try_update_bond_information(&bond_info)?;
         self.events
-            .try_send(SecurityEventData::EnableEncryption(self.conn_handle, bond_info.clone()))
+            .try_send(SecurityEventData::EnableEncryption(
+                self.storage.handle,
+                bond_info.clone(),
+            ))
             .map_err(|_| Error::OutOfMemory)?;
         Ok(bond_info)
     }
@@ -1243,7 +1228,7 @@ impl<'sm, 'cm, 'cm2, 'cs, P: PacketPool> PairingOps<P> for PairingOpsImpl<'sm, '
         }
         if let Some(bond) = self.find_bond() {
             self.events
-                .try_send(SecurityEventData::EnableEncryption(self.conn_handle, bond.clone()))
+                .try_send(SecurityEventData::EnableEncryption(self.storage.handle, bond.clone()))
                 .map_err(|_| Error::OutOfMemory)?;
             Ok(Some(bond))
         } else {
@@ -1264,7 +1249,7 @@ impl<'sm, 'cm, 'cm2, 'cs, P: PacketPool> PairingOps<P> for PairingOpsImpl<'sm, '
     }
 
     fn connection_handle(&mut self) -> ConnHandle {
-        self.conn_handle
+        self.storage.handle
     }
 
     fn try_send_connection_event(&mut self, event: ConnectionEvent) -> Result<(), Error> {
@@ -1457,8 +1442,6 @@ mod tests {
         let cmd = SmpCommand {
             command: Command::PairingRequest,
             payload: request,
-            handle,
-            peer_identity: peer,
         };
         unwrap!(mgr.with_connected_handle(handle, |storage| {
             let result = inner.handle_peripheral(&mut bonds, &events, &cmd, mgr, storage);

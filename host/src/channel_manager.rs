@@ -557,6 +557,7 @@ impl<'d, P: PacketPool> ChannelManager<'d, P> {
         Err(Error::NotFound)
     }
 
+    #[inline(never)]
     pub(crate) fn dispatch(&self, channel: u16, pdu: Pdu<P::Packet>) -> Result<(), Error> {
         if channel < BASE_ID || usize::from(channel - BASE_ID) >= self.channels.as_ptr().len() {
             return Err(Error::InvalidChannelId);
