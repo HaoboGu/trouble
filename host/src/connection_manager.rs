@@ -523,6 +523,7 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
         self.with_connected_handle(h, |storage| f(&mut storage.reassembly))
     }
 
+    #[inline(never)]
     pub(crate) fn disconnected(&self, h: ConnHandle, reason: Status) -> Result<(), Error> {
         for storage in self.connections.borrow_mut().iter_mut() {
             if h == storage.handle && storage.state != ConnectionState::Disconnected {
@@ -1020,6 +1021,7 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
         }
     }
 
+    #[inline(never)]
     pub(crate) fn handle_security_channel(
         &self,
         handle: ConnHandle,

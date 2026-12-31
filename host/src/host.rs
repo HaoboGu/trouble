@@ -45,7 +45,7 @@ use bt_hci::event::le::{
 };
 #[cfg(feature = "iso")]
 use bt_hci::event::le::{LeCisEstablished, LeCisRequest};
-use bt_hci::event::{DisconnectionComplete, EventKind, NumberOfCompletedPackets, Vendor};
+use bt_hci::event::{DisconnectionComplete, EventKind, EventPacket, NumberOfCompletedPackets, Vendor};
 #[cfg(any(feature = "security", feature = "per-connection-address"))]
 use bt_hci::param::BdAddr;
 #[cfg(feature = "scan")]
@@ -390,6 +390,11 @@ where
     pub(crate) fn rpa_timeout(&self) -> &Cell<Duration> {
         &self.state.rpa_timeout
     }
+}
+
+struct ReassembledAcl<P> {
+    channel: u16,
+    pdu: Pdu<P>,
 }
 
 impl<'d, T, P> BleHost<'d, T, P>
@@ -767,10 +772,10 @@ where
         true
     }
 
-    pub(crate) fn handle_acl(&self, acl: AclPacket<'_>, event_handler: &dyn EventHandler) -> Result<(), Error> {
+    #[inline(never)]
+    fn reassemble_acl(&self, acl: AclPacket<'_>) -> Result<Option<ReassembledAcl<P::Packet>>, Error> {
         self.state.connections.received(acl.handle())?;
-        let handle = acl.handle();
-        let (header, pdu) = match acl.boundary_flag() {
+        match acl.boundary_flag() {
             AclPacketBoundary::FirstFlushable => {
                 let (header, data) = L2capHeader::from_hci_bytes(acl.data())?;
 
@@ -793,7 +798,10 @@ where
 
                 // Fast-path for complete signalling packets
                 if header.channel == L2CAP_CID_LE_U_SIGNAL && data.len() == header.length as usize {
-                    return self.state.channels.signal(acl.handle(), data, &self.state.connections);
+                    self.state
+                        .channels
+                        .signal(acl.handle(), data, &self.state.connections)?;
+                    return Ok(None);
                 }
 
                 trace!(
@@ -837,7 +845,7 @@ where
                                 }
                             })
                             .inspect_err(|_| self.state.channels.disconnect_by_cid(header.channel))?;
-                        return Ok(());
+                        return Ok(None);
                     }
 
                     // For dynamic channels, validate PDU length against MPS before reassembly.
@@ -858,7 +866,7 @@ where
                             Ok(())
                         }
                     })?;
-                    return Ok(());
+                    Ok(None)
                 } else {
                     #[allow(unused_mut)]
                     let mut result = None;
@@ -893,11 +901,11 @@ where
                         {
                             result.replace((state, pdu));
                         } else {
-                            return Ok(());
+                            return Ok(None);
                         }
                     }
 
-                    if let Some((state, pdu)) = result {
+                    let (state, pdu) = if let Some((state, pdu)) = result {
                         (state, pdu)
                     } else {
                         // For dynamic channels, validate PDU length against MPS before reassembly.
@@ -917,199 +925,486 @@ where
                             return Err(Error::InvalidState);
                         };
                         (state, pdu)
-                    }
+                    };
+                    Ok(Some(ReassembledAcl {
+                        channel: state.channel,
+                        pdu,
+                    }))
                 }
             }
             // Next (potentially last) in a fragment
             AclPacketBoundary::Continuing => {
                 trace!("[host] inbound l2cap len = {}", acl.data().len(),);
                 // Get the existing fragment
-                if let Some((header, p)) = self.state.connections.reassembly(acl.handle(), |p| {
-                    if !p.in_progress() {
-                        warn!(
-                            "[host] unexpected continuation fragment of length {} for handle {}: {:?}",
-                            acl.data().len(),
-                            acl.handle().raw(),
-                            p
-                        );
-                        return Err(Error::InvalidState);
-                    }
-                    p.update(acl.data())
-                })? {
-                    (header, p)
-                } else {
-                    // Do not process yet
-                    return Ok(());
-                }
+                Ok(self
+                    .state
+                    .connections
+                    .reassembly(acl.handle(), |p| {
+                        if !p.in_progress() {
+                            warn!(
+                                "[host] unexpected continuation fragment of length {} for handle {}: {:?}",
+                                acl.data().len(),
+                                acl.handle().raw(),
+                                p
+                            );
+                            return Err(Error::InvalidState);
+                        }
+                        p.update(acl.data())
+                    })?
+                    .map(|(header, pdu)| ReassembledAcl {
+                        channel: header.channel,
+                        pdu,
+                    }))
             }
             other => {
                 warn!("Unexpected boundary flag: {:?}!", other);
-                return Err(Error::NotSupported);
+                Err(Error::NotSupported)
             }
-        };
+        }
+    }
 
-        match header.channel {
-            L2CAP_CID_ATT => {
-                // Handle ATT MTU exchange here since it doesn't strictly require
-                // gatt to be enabled.
-                let a = att::Att::decode(pdu.as_ref());
-                if let Ok(att::Att::Client(AttClient::Request(att::AttReq::ExchangeMtu { mtu }))) = a {
-                    let mtu = self.state.connections.exchange_att_mtu(acl.handle(), mtu);
+    #[inline(never)]
+    fn handle_att_pdu(&self, handle: ConnHandle, pdu: Pdu<P::Packet>) -> Result<(), Error> {
+        // Handle ATT MTU exchange here since it doesn't strictly require
+        // gatt to be enabled.
+        let a = att::Att::decode(pdu.as_ref());
+        if let Ok(att::Att::Client(AttClient::Request(att::AttReq::ExchangeMtu { mtu }))) = a {
+            let mtu = self.state.connections.exchange_att_mtu(handle, mtu);
 
-                    let rsp = att::Att::Server(AttServer::Response(att::AttRsp::ExchangeMtu { mtu }));
+            let rsp = att::Att::Server(AttServer::Response(att::AttRsp::ExchangeMtu { mtu }));
+            let l2cap = L2capHeader {
+                channel: L2CAP_CID_ATT,
+                length: 3,
+            };
+
+            let mut packet = pdu.into_inner();
+            let mut w = WriteCursor::new(packet.as_mut());
+            w.write_hci(&l2cap)?;
+            w.write(rsp)?;
+
+            debug!("[host] agreed att MTU of {}", mtu);
+            let len = w.len();
+            self.state.connections.try_outbound(handle, Pdu::new(packet, len))?;
+        } else if let Ok(att::Att::Server(AttServer::Response(att::AttRsp::ExchangeMtu { mtu }))) = a {
+            debug!("[host] remote agreed att MTU of {}", mtu);
+            self.state.connections.exchange_att_mtu(handle, mtu);
+            #[cfg(feature = "gatt")]
+            self.state.connections.post_gatt_client(handle, pdu)?;
+        } else {
+            #[cfg(feature = "gatt")]
+            match a {
+                Ok(att::Att::Client(AttClient::Confirmation(_))) => {
+                    self.state.connections.signal_indication_confirmation(handle);
+                }
+                Ok(att::Att::Client(_)) => {
+                    if let Err(e) = self.state.connections.post_gatt(handle, pdu) {
+                        if e == Error::OutOfMemory {
+                            // The GATT queue is full and the PDU is dropped, so the link lost
+                            // a request or a write.
+                            self.state.connections.request_handle_disconnect(
+                                handle,
+                                DisconnectReason::RemoteDeviceTerminatedConnLowResources,
+                            );
+                        }
+                        return Err(e);
+                    }
+                }
+                Ok(att::Att::Server(AttServer::Unsolicited(att::AttUns::Indicate { .. }))) => {
+                    // Per BLE spec, ATT_HANDLE_VALUE_CFM must always be sent in response
+                    // to an indication, regardless of whether a GATT client task is running.
+                    let cfm = att::Att::Client(AttClient::Confirmation(crate::att::AttCfm::ConfirmIndication));
                     let l2cap = L2capHeader {
                         channel: L2CAP_CID_ATT,
-                        length: 3,
+                        length: cfm.size() as u16,
                     };
-
-                    let mut packet = pdu.into_inner();
-                    let mut w = WriteCursor::new(packet.as_mut());
+                    let mut buf = P::allocate().ok_or(Error::OutOfMemory)?;
+                    let mut w = WriteCursor::new(buf.as_mut());
                     w.write_hci(&l2cap)?;
-                    w.write(rsp)?;
-
-                    debug!("[host] agreed att MTU of {}", mtu);
+                    w.write(cfm)?;
                     let len = w.len();
-                    self.state
-                        .connections
-                        .try_outbound(acl.handle(), Pdu::new(packet, len))?;
-                } else if let Ok(att::Att::Server(AttServer::Response(att::AttRsp::ExchangeMtu { mtu }))) = a {
-                    debug!("[host] remote agreed att MTU of {}", mtu);
-                    self.state.connections.exchange_att_mtu(acl.handle(), mtu);
-                    #[cfg(feature = "gatt")]
-                    self.state.connections.post_gatt_client(acl.handle(), pdu)?;
-                } else {
-                    #[cfg(feature = "gatt")]
-                    match a {
-                        Ok(att::Att::Client(AttClient::Confirmation(_))) => {
-                            self.state.connections.signal_indication_confirmation(acl.handle());
-                        }
-                        Ok(att::Att::Client(_)) => {
-                            if let Err(e) = self.state.connections.post_gatt(acl.handle(), pdu) {
-                                if e == Error::OutOfMemory {
-                                    // The GATT queue is full and the PDU is dropped, so the link lost
-                                    // a request or a write.
-                                    self.state.connections.request_handle_disconnect(
-                                        acl.handle(),
-                                        DisconnectReason::RemoteDeviceTerminatedConnLowResources,
-                                    );
-                                }
-                                return Err(e);
-                            }
-                        }
-                        Ok(att::Att::Server(AttServer::Unsolicited(att::AttUns::Indicate { .. }))) => {
-                            // Per BLE spec, ATT_HANDLE_VALUE_CFM must always be sent in response
-                            // to an indication, regardless of whether a GATT client task is running.
-                            let cfm = att::Att::Client(AttClient::Confirmation(crate::att::AttCfm::ConfirmIndication));
-                            let l2cap = L2capHeader {
-                                channel: L2CAP_CID_ATT,
-                                length: cfm.size() as u16,
-                            };
-                            let mut buf = P::allocate().ok_or(Error::OutOfMemory)?;
-                            let mut w = WriteCursor::new(buf.as_mut());
-                            w.write_hci(&l2cap)?;
-                            w.write(cfm)?;
-                            let len = w.len();
-                            self.state.connections.try_outbound(acl.handle(), Pdu::new(buf, len))?;
+                    self.state.connections.try_outbound(handle, Pdu::new(buf, len))?;
 
-                            // Also queue the indication for the GATT client if possible
-                            let _ = self.state.connections.post_gatt_client(acl.handle(), pdu);
-                        }
-                        Ok(att::Att::Server(_)) => {
-                            if let Err(e) = self.state.connections.post_gatt_client(acl.handle(), pdu) {
-                                return Err(Error::OutOfMemory);
-                            }
-                        }
-                        Err(e) => {
-                            warn!("Error decoding attribute payload: {:?}", e);
-                            // An empty PDU has no opcode: ignore it.
-                            let Some(&opcode) = pdu.as_ref().first() else {
-                                return Ok(());
-                            };
-                            // Answer only requests; see `decode_error_code`.
-                            if let Some(code) = att::decode_error_code(opcode) {
-                                let rsp = att::Att::Server(AttServer::Response(att::AttRsp::Error {
-                                    request: opcode,
-                                    handle: 0,
-                                    code,
-                                }));
-                                let l2cap = L2capHeader {
-                                    channel: L2CAP_CID_ATT,
-                                    length: rsp.size() as u16,
-                                };
-                                let mut packet = pdu.into_inner();
-                                let mut w = WriteCursor::new(packet.as_mut());
-                                w.write_hci(&l2cap)?;
-                                w.write(rsp)?;
-                                let len = w.len();
-                                self.state
-                                    .connections
-                                    .try_outbound(acl.handle(), Pdu::new(packet, len))?;
-                            }
-                        }
+                    // Also queue the indication for the GATT client if possible
+                    let _ = self.state.connections.post_gatt_client(handle, pdu);
+                }
+                Ok(att::Att::Server(_)) => {
+                    if let Err(e) = self.state.connections.post_gatt_client(handle, pdu) {
+                        return Err(Error::OutOfMemory);
                     }
-                    #[cfg(not(feature = "gatt"))]
-                    {
-                        if let Ok(att::Att::Client(_)) = a {
-                            drop(a);
-
-                            let opcode = pdu.as_ref()[0];
-                            let rsp = att::Att::Server(AttServer::Response(att::AttRsp::Error {
-                                request: opcode,
-                                handle: acl.handle().raw(),
-                                code: att::AttErrorCode::ATTRIBUTE_NOT_FOUND,
-                            }));
-
-                            let mut packet = pdu.into_inner();
-                            let mut w = WriteCursor::new(packet.as_mut());
-
-                            let l2cap = L2capHeader {
-                                channel: L2CAP_CID_ATT,
-                                length: rsp.size() as u16,
-                            };
-
-                            w.write_hci(&l2cap)?;
-                            w.write(rsp)?;
-
-                            let len = w.len();
-                            self.state
-                                .connections
-                                .try_outbound(acl.handle(), Pdu::new(packet, len))?;
-                            warn!("[host] got attribute request but 'gatt' feature is not enabled.");
-                            return Ok(());
-                        } else {
-                            warn!("Got unsupported ATT: {:?}", a);
-                            return Err(Error::NotSupported);
-                        }
+                }
+                Err(e) => {
+                    warn!("Error decoding attribute payload: {:?}", e);
+                    // An empty PDU has no opcode: ignore it.
+                    let Some(&opcode) = pdu.as_ref().first() else {
+                        return Ok(());
+                    };
+                    // Answer only requests; see `decode_error_code`.
+                    if let Some(code) = att::decode_error_code(opcode) {
+                        let rsp = att::Att::Server(AttServer::Response(att::AttRsp::Error {
+                            request: opcode,
+                            handle: 0,
+                            code,
+                        }));
+                        let l2cap = L2capHeader {
+                            channel: L2CAP_CID_ATT,
+                            length: rsp.size() as u16,
+                        };
+                        let mut packet = pdu.into_inner();
+                        let mut w = WriteCursor::new(packet.as_mut());
+                        w.write_hci(&l2cap)?;
+                        w.write(rsp)?;
+                        let len = w.len();
+                        self.state.connections.try_outbound(handle, Pdu::new(packet, len))?;
                     }
                 }
             }
-            L2CAP_CID_LE_U_SIGNAL => {
-                self.state
-                    .channels
-                    .signal(handle, pdu.as_ref(), &self.state.connections)?;
+            #[cfg(not(feature = "gatt"))]
+            {
+                if let Ok(att::Att::Client(_)) = a {
+                    drop(a);
+
+                    let opcode = pdu.as_ref()[0];
+                    let rsp = att::Att::Server(AttServer::Response(att::AttRsp::Error {
+                        request: opcode,
+                        handle: handle.raw(),
+                        code: att::AttErrorCode::ATTRIBUTE_NOT_FOUND,
+                    }));
+
+                    let mut packet = pdu.into_inner();
+                    let mut w = WriteCursor::new(packet.as_mut());
+
+                    let l2cap = L2capHeader {
+                        channel: L2CAP_CID_ATT,
+                        length: rsp.size() as u16,
+                    };
+
+                    w.write_hci(&l2cap)?;
+                    w.write(rsp)?;
+
+                    let len = w.len();
+                    self.state.connections.try_outbound(handle, Pdu::new(packet, len))?;
+                    warn!("[host] got attribute request but 'gatt' feature is not enabled.");
+                    return Ok(());
+                } else {
+                    warn!("Got unsupported ATT: {:?}", a);
+                    return Err(Error::NotSupported);
+                }
             }
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn handle_acl_error(&self, handle: ConnHandle, e: Error) {
+        warn!("[host] encountered error processing ACL data for {:?}: {:?}", handle, e);
+
+        match e {
+            Error::InvalidState | Error::Disconnected => {
+                warn!("[host] requesting {:?} to be disconnected", handle);
+                self.state.connections.log_status(true);
+                self.state
+                    .connections
+                    .request_handle_disconnect(handle, DisconnectReason::RemoteUserTerminatedConn);
+            }
+            _ => {}
+        }
+
+        let mut m = self.state.metrics.borrow_mut();
+        m.rx_errors = m.rx_errors.wrapping_add(1);
+    }
+
+    #[inline(never)]
+    fn handle_le_event(&self, data: &[u8], event_handler: &dyn EventHandler) -> Result<Option<ConnHandle>, Error> {
+        let event = unwrap!(LeEventPacket::from_hci_bytes_complete(data));
+        match event.kind {
+            LeEventKind::LeConnectionComplete => {
+                let e = unwrap!(LeConnectionComplete::from_hci_bytes_complete(event.data));
+                if !self.handle_connection(
+                    e.status,
+                    e.handle,
+                    Address::new(e.peer_addr_kind, e.peer_addr),
+                    e.role,
+                    ConnParams {
+                        conn_interval: Duration::from_micros(e.conn_interval.as_micros()),
+                        peripheral_latency: e.peripheral_latency,
+                        supervision_timeout: Duration::from_micros(e.supervision_timeout.as_micros()),
+                    },
+                    #[cfg(feature = "security")]
+                    ResolvablePrivateAddrs::none(),
+                ) {
+                    return Ok(Some(e.handle));
+                }
+            }
+            LeEventKind::LeEnhancedConnectionComplete => {
+                let e = unwrap!(LeEnhancedConnectionComplete::from_hci_bytes_complete(event.data));
+                if !self.handle_connection(
+                    e.status,
+                    e.handle,
+                    Address::new(e.peer_addr_kind, e.peer_addr),
+                    e.role,
+                    ConnParams {
+                        conn_interval: Duration::from_micros(e.conn_interval.as_micros()),
+                        peripheral_latency: e.peripheral_latency,
+                        supervision_timeout: Duration::from_micros(e.supervision_timeout.as_micros()),
+                    },
+                    #[cfg(feature = "security")]
+                    ResolvablePrivateAddrs {
+                        local: Some(e.local_resolvable_private_addr).filter(|a| *a.raw() != [0; 6]),
+                        peer: Some(e.peer_resolvable_private_addr).filter(|a| *a.raw() != [0; 6]),
+                    },
+                ) {
+                    return Ok(Some(e.handle));
+                }
+            }
+            LeEventKind::LeScanTimeout => {
+                #[cfg(feature = "scan")]
+                self.state.scan_timeout.signal(());
+            }
+            LeEventKind::LeAdvertisingSetTerminated => {
+                let set = unwrap!(LeAdvertisingSetTerminated::from_hci_bytes_complete(event.data));
+                #[cfg(feature = "per-connection-address")]
+                if set.status.to_result().is_ok() {
+                    self.state.connections.set_adv_source(
+                        set.handle,
+                        set.adv_handle,
+                        self.state.advertise_state.address_of(set.adv_handle),
+                    );
+                }
+                self.state.advertise_state.terminate(set.adv_handle);
+            }
+            LeEventKind::LeExtendedAdvertisingReport => {
+                #[cfg(feature = "scan")]
+                {
+                    let data = unwrap!(LeExtendedAdvertisingReport::from_hci_bytes_complete(event.data));
+                    event_handler.on_ext_adv_reports(data.reports.iter());
+                }
+            }
+            LeEventKind::LeAdvertisingReport => {
+                #[cfg(feature = "scan")]
+                {
+                    let data = unwrap!(LeAdvertisingReport::from_hci_bytes_complete(event.data));
+                    event_handler.on_adv_reports(data.reports.iter());
+                }
+            }
+            LeEventKind::LeLongTermKeyRequest => {
+                self.state.connections.handle_security_hci_le_event(event)?;
+            }
+            LeEventKind::LePhyUpdateComplete => {
+                let event = unwrap!(LePhyUpdateComplete::from_hci_bytes_complete(event.data));
+                if let Err(e) = event.status.to_result() {
+                    warn!("[host] error updating phy for {:?}: {:?}", event.handle, e);
+                }
+                let _ = self
+                    .state
+                    .connections
+                    .post_handle_event(event.handle, phy_update_event(&event));
+            }
+            LeEventKind::LeConnectionUpdateComplete => {
+                let event = unwrap!(LeConnectionUpdateComplete::from_hci_bytes_complete(event.data));
+                if let Err(e) = event.status.to_result() {
+                    warn!(
+                        "[host] error updating connection parameters for {:?}: {:?}",
+                        event.handle, e
+                    );
+                }
+                let _ = self
+                    .state
+                    .connections
+                    .post_handle_event(event.handle, connection_update_event(&event));
+            }
+            LeEventKind::LeDataLengthChange => {
+                let event = unwrap!(LeDataLengthChange::from_hci_bytes_complete(event.data));
+                let _ = self.state.connections.post_handle_event(
+                    event.handle,
+                    ConnectionEvent::DataLengthUpdated {
+                        max_tx_octets: event.max_tx_octets,
+                        max_tx_time: event.max_tx_time,
+                        max_rx_octets: event.max_rx_octets,
+                        max_rx_time: event.max_rx_time,
+                    },
+                );
+            }
+            LeEventKind::LeFrameSpaceUpdateComplete => {
+                let event = unwrap!(LeFrameSpaceUpdateComplete::from_hci_bytes_complete(event.data));
+                if let Err(e) = event.status.to_result() {
+                    warn!("[host] error updating frame space for {:?}: {:?}", event.handle, e);
+                } else {
+                    let _ = self.state.connections.post_handle_event(
+                        event.handle,
+                        ConnectionEvent::FrameSpaceUpdated {
+                            frame_space: Duration::from_micros(event.frame_space.as_micros()),
+                            initiator: event.initiator,
+                            phys: event.phys,
+                            spacing_types: event.spacing_types,
+                        },
+                    );
+                }
+            }
+            #[cfg(feature = "subrating")]
+            LeEventKind::LeSubrateChange => {
+                let event = unwrap!(LeSubrateChange::from_hci_bytes_complete(event.data));
+                if let Err(e) = event.status.to_result() {
+                    warn!("[host] error in subrate change for {:?}: {:?}", event.handle, e);
+                } else {
+                    let _ = self.state.connections.post_handle_event(
+                        event.handle,
+                        ConnectionEvent::SubratingParamsUpdated {
+                            subrate_factor: event.subrate_factor,
+                            peripheral_latency: event.peripheral_latency,
+                            continuation_number: event.continuation_number,
+                            supervision_timeout: Duration::from_micros(event.supervision_timeout.as_micros()),
+                        },
+                    );
+                }
+            }
+            LeEventKind::LeConnectionRateChange => {
+                let event = unwrap!(LeConnectionRateChange::from_hci_bytes_complete(event.data));
+                if let Err(e) = event.status.to_result() {
+                    warn!("[host] error in connection rate change for {:?}: {:?}", event.handle, e);
+                } else {
+                    let _ = self.state.connections.post_handle_event(
+                        event.handle,
+                        ConnectionEvent::ConnectionRateChanged {
+                            conn_interval: Duration::from_micros(event.conn_interval.as_micros()),
+                            subrate_factor: event.subrate_factor,
+                            peripheral_latency: event.peripheral_latency,
+                            continuation_number: event.continuation_number,
+                            supervision_timeout: Duration::from_micros(event.supervision_timeout.as_micros()),
+                        },
+                    );
+                }
+            }
+            LeEventKind::LeRemoteConnectionParameterRequest => {
+                let event = unwrap!(LeRemoteConnectionParameterRequest::from_hci_bytes_complete(event.data));
+                let req = ConnectionParamsRequest::new(
+                    RequestedConnParams {
+                        min_connection_interval: Duration::from_micros(event.interval_min.as_micros()),
+                        max_connection_interval: Duration::from_micros(event.interval_max.as_micros()),
+                        max_latency: event.max_latency,
+                        supervision_timeout: Duration::from_micros(event.timeout.as_micros()),
+                        ..Default::default()
+                    },
+                    event.handle,
+                    None,
+                    #[cfg(feature = "connection-params-update")]
+                    false,
+                );
+                let _ = self
+                    .state
+                    .connections
+                    .post_handle_event(event.handle, ConnectionEvent::RequestConnectionParams(req));
+            }
+            #[cfg(feature = "iso")]
+            LeEventKind::LeCisRequest => {
+                let e = unwrap!(LeCisRequest::from_hci_bytes_complete(event.data));
+                event_handler.on_cis_request(&e);
+            }
+            #[cfg(feature = "iso")]
+            LeEventKind::LeCisEstablished => {
+                let e = unwrap!(LeCisEstablished::from_hci_bytes_complete(event.data));
+                event_handler.on_cis_established(&e);
+            }
+            _ => {
+                warn!("Unknown LE event!");
+            }
+        }
+        Ok(None)
+    }
+
+    #[inline(never)]
+    fn handle_hci_event(
+        &self,
+        event: EventPacket<'_>,
+        event_handler: &dyn EventHandler,
+    ) -> Result<Option<ConnHandle>, Error> {
+        match event.kind {
+            EventKind::Le => self.handle_le_event(event.data, event_handler),
+            EventKind::DisconnectionComplete => {
+                let e = unwrap!(DisconnectionComplete::from_hci_bytes_complete(event.data));
+                let handle = e.handle;
+                let reason = if let Err(e) = e.status.to_result() {
+                    info!("[host] disconnection event on handle {}, status: {:?}", handle.raw(), e);
+                    None
+                } else if let Err(err) = e.reason.to_result() {
+                    info!(
+                        "[host] disconnection event on handle {}, reason: {:?}",
+                        handle.raw(),
+                        err
+                    );
+                    Some(e.reason)
+                } else {
+                    info!("[host] disconnection event on handle {}", handle.raw());
+                    None
+                }
+                .unwrap_or(Status::UNSPECIFIED);
+                let _ = self.state.connections.disconnected(handle, reason);
+                let _ = self.state.channels.disconnected(handle);
+                let mut m = self.state.metrics.borrow_mut();
+                m.disconnect_events = m.disconnect_events.wrapping_add(1);
+                Ok(None)
+            }
+            EventKind::NumberOfCompletedPackets => {
+                let c = unwrap!(NumberOfCompletedPackets::from_hci_bytes_complete(event.data));
+                for entry in c.completed_packets.iter() {
+                    match (entry.handle(), entry.num_completed_packets()) {
+                        (Ok(handle), Ok(completed)) => {
+                            let _ = self.state.connections.confirm_sent(handle, completed as usize);
+                            event_handler.on_packets_completed(completed as usize);
+                        }
+                        (Ok(handle), Err(e)) => {
+                            warn!("[host] error processing completed packets for {:?}: {:?}", handle, e);
+                        }
+                        _ => {}
+                    }
+                }
+                Ok(None)
+            }
+            EventKind::Vendor => {
+                let vendor = unwrap!(Vendor::from_hci_bytes_complete(event.data));
+                event_handler.on_vendor(&vendor);
+                Ok(None)
+            }
+            EventKind::EncryptionChangeV1 | EventKind::EncryptionKeyRefreshComplete => {
+                self.state.connections.handle_security_hci_event(event)?;
+                Ok(None)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    #[inline(never)]
+    pub(crate) fn handle_acl(&self, acl: AclPacket<'_>, event_handler: &dyn EventHandler) -> Result<(), Error> {
+        let handle = acl.handle();
+        let Some(ReassembledAcl { channel, pdu }) = self.reassemble_acl(acl)? else {
+            return Ok(());
+        };
+
+        match channel {
+            L2CAP_CID_ATT => self.handle_att_pdu(handle, pdu),
+            L2CAP_CID_LE_U_SIGNAL => self
+                .state
+                .channels
+                .signal(handle, pdu.as_ref(), &self.state.connections),
             L2CAP_CID_LE_U_SECURITY_MANAGER => {
                 self.state
                     .connections
-                    .handle_security_channel(acl.handle(), pdu, event_handler)?;
+                    .handle_security_channel(handle, pdu, event_handler)
             }
-            other if other >= L2CAP_CID_DYN_START => match self.state.channels.dispatch(header.channel, pdu) {
-                Ok(_) => {}
+            other if other >= L2CAP_CID_DYN_START => match self.state.channels.dispatch(other, pdu) {
+                Ok(_) => Ok(()),
                 Err(e) => {
                     warn!("Error dispatching l2cap packet to channel: {:?}", e);
-                    return Err(e);
+                    Err(e)
                 }
             },
             chan => {
                 debug!(
                     "[host] conn {:?} attempted to use unsupported l2cap channel {}, ignoring",
-                    acl.handle(),
-                    chan
+                    handle, chan
                 );
-                return Ok(());
+                Ok(())
             }
         }
-        Ok(())
     }
 
     // Send l2cap signal payload
@@ -1426,327 +1721,38 @@ impl<'d, C: Controller, P: PacketPool> RxRunner<'d, C, P> {
         // use embassy_time::Instant;
         // let mut last = Instant::now();
         loop {
-            // Task handling receiving data from the controller.
-            let mut rx = host.controller.alloc_buf().map_err(BleHostError::Controller)?;
-            // let now = Instant::now();
-            // let elapsed = (now - last).as_millis();
-            // if elapsed >= 1 {
-            //     trace!("[host] time since last poll was {} us", elapsed);
-            // }
-            let result = host.controller.read(&mut rx).await;
-            // last = Instant::now();
-            //        trace!("[host] polling took {} ms", (polled - started).as_millis());
-            match result {
-                Ok(ControllerToHostPacket::Acl(acl)) => match host.handle_acl(acl, event_handler) {
-                    Ok(_) => {}
+            let disconnect_handle = {
+                // Task handling receiving data from the controller.
+                let mut rx = host.controller.alloc_buf().map_err(BleHostError::Controller)?;
+                let result = host.controller.read(&mut rx).await;
+                match result {
+                    Ok(ControllerToHostPacket::Acl(acl)) => {
+                        let handle = acl.handle();
+                        if let Err(e) = host.handle_acl(acl, event_handler) {
+                            host.handle_acl_error(handle, e);
+                        }
+                        None
+                    }
+                    Ok(ControllerToHostPacket::Event(event)) => host.handle_hci_event(event, event_handler)?,
+                    #[cfg(feature = "iso")]
+                    Ok(ControllerToHostPacket::Iso(packet)) => {
+                        event_handler.on_iso_data(&packet);
+                        None
+                    }
+                    Ok(_) => None,
                     Err(e) => {
-                        warn!(
-                            "[host] encountered error processing ACL data for {:?}: {:?}",
-                            acl.handle(),
-                            e
-                        );
-
-                        match e {
-                            Error::InvalidState | Error::Disconnected => {
-                                warn!("[host] requesting {:?} to be disconnected", acl.handle());
-                                host.state.connections.log_status(true);
-                                host.state.connections.request_handle_disconnect(
-                                    acl.handle(),
-                                    DisconnectReason::RemoteUserTerminatedConn,
-                                );
-                            }
-                            _ => {}
-                        }
-
-                        let mut m = host.state.metrics.borrow_mut();
-                        m.rx_errors = m.rx_errors.wrapping_add(1);
-                    }
-                },
-                Ok(ControllerToHostPacket::Event(event)) => {
-                    match event.kind {
-                        EventKind::Le => {
-                            let event = unwrap!(LeEventPacket::from_hci_bytes_complete(event.data));
-                            match event.kind {
-                                LeEventKind::LeConnectionComplete => {
-                                    let e = unwrap!(LeConnectionComplete::from_hci_bytes_complete(event.data));
-                                    if !host.handle_connection(
-                                        e.status,
-                                        e.handle,
-                                        Address::new(e.peer_addr_kind, e.peer_addr),
-                                        e.role,
-                                        ConnParams {
-                                            conn_interval: Duration::from_micros(e.conn_interval.as_micros()),
-                                            peripheral_latency: e.peripheral_latency,
-                                            supervision_timeout: Duration::from_micros(
-                                                e.supervision_timeout.as_micros(),
-                                            ),
-                                        },
-                                        #[cfg(feature = "security")]
-                                        ResolvablePrivateAddrs::none(),
-                                    ) {
-                                        let _ = host
-                                            .async_command(Disconnect::new(
-                                                e.handle,
-                                                DisconnectReason::RemoteDeviceTerminatedConnLowResources,
-                                            ))
-                                            .await;
-                                        host.state.connect_command_state.canceled();
-                                    }
-                                }
-                                LeEventKind::LeEnhancedConnectionComplete => {
-                                    let e = unwrap!(LeEnhancedConnectionComplete::from_hci_bytes_complete(event.data));
-                                    if !host.handle_connection(
-                                        e.status,
-                                        e.handle,
-                                        Address::new(e.peer_addr_kind, e.peer_addr),
-                                        e.role,
-                                        ConnParams {
-                                            conn_interval: Duration::from_micros(e.conn_interval.as_micros()),
-                                            peripheral_latency: e.peripheral_latency,
-                                            supervision_timeout: Duration::from_micros(
-                                                e.supervision_timeout.as_micros(),
-                                            ),
-                                        },
-                                        #[cfg(feature = "security")]
-                                        ResolvablePrivateAddrs {
-                                            local: Some(e.local_resolvable_private_addr).filter(|a| *a.raw() != [0; 6]),
-                                            peer: Some(e.peer_resolvable_private_addr).filter(|a| *a.raw() != [0; 6]),
-                                        },
-                                    ) {
-                                        let _ = host
-                                            .async_command(Disconnect::new(
-                                                e.handle,
-                                                DisconnectReason::RemoteDeviceTerminatedConnLowResources,
-                                            ))
-                                            .await;
-                                        host.state.connect_command_state.canceled();
-                                    }
-                                }
-                                LeEventKind::LeScanTimeout => {
-                                    #[cfg(feature = "scan")]
-                                    host.state.scan_timeout.signal(());
-                                }
-                                LeEventKind::LeAdvertisingSetTerminated => {
-                                    let set = unwrap!(LeAdvertisingSetTerminated::from_hci_bytes_complete(event.data));
-                                    #[cfg(feature = "per-connection-address")]
-                                    if set.status.to_result().is_ok() {
-                                        host.state.connections.set_adv_source(
-                                            set.handle,
-                                            set.adv_handle,
-                                            host.state.advertise_state.address_of(set.adv_handle),
-                                        );
-                                    }
-                                    host.state.advertise_state.terminate(set.adv_handle);
-                                }
-                                LeEventKind::LeExtendedAdvertisingReport => {
-                                    #[cfg(feature = "scan")]
-                                    {
-                                        let data =
-                                            unwrap!(LeExtendedAdvertisingReport::from_hci_bytes_complete(event.data));
-                                        event_handler.on_ext_adv_reports(data.reports.iter());
-                                    }
-                                }
-                                LeEventKind::LeAdvertisingReport => {
-                                    #[cfg(feature = "scan")]
-                                    {
-                                        let data = unwrap!(LeAdvertisingReport::from_hci_bytes_complete(event.data));
-                                        event_handler.on_adv_reports(data.reports.iter());
-                                    }
-                                }
-                                LeEventKind::LeLongTermKeyRequest => {
-                                    host.state.connections.handle_security_hci_le_event(event)?;
-                                }
-                                LeEventKind::LePhyUpdateComplete => {
-                                    let event = unwrap!(LePhyUpdateComplete::from_hci_bytes_complete(event.data));
-                                    if let Err(e) = event.status.to_result() {
-                                        warn!("[host] error updating phy for {:?}: {:?}", event.handle, e);
-                                    }
-                                    let _ = host
-                                        .state
-                                        .connections
-                                        .post_handle_event(event.handle, phy_update_event(&event));
-                                }
-                                LeEventKind::LeConnectionUpdateComplete => {
-                                    let event =
-                                        unwrap!(LeConnectionUpdateComplete::from_hci_bytes_complete(event.data));
-                                    if let Err(e) = event.status.to_result() {
-                                        warn!(
-                                            "[host] error updating connection parameters for {:?}: {:?}",
-                                            event.handle, e
-                                        );
-                                    }
-                                    let _ = host
-                                        .state
-                                        .connections
-                                        .post_handle_event(event.handle, connection_update_event(&event));
-                                }
-                                LeEventKind::LeDataLengthChange => {
-                                    let event = unwrap!(LeDataLengthChange::from_hci_bytes_complete(event.data));
-                                    let _ = host.state.connections.post_handle_event(
-                                        event.handle,
-                                        ConnectionEvent::DataLengthUpdated {
-                                            max_tx_octets: event.max_tx_octets,
-                                            max_tx_time: event.max_tx_time,
-                                            max_rx_octets: event.max_rx_octets,
-                                            max_rx_time: event.max_rx_time,
-                                        },
-                                    );
-                                }
-                                LeEventKind::LeFrameSpaceUpdateComplete => {
-                                    let event =
-                                        unwrap!(LeFrameSpaceUpdateComplete::from_hci_bytes_complete(event.data));
-                                    if let Err(e) = event.status.to_result() {
-                                        warn!("[host] error updating frame space for {:?}: {:?}", event.handle, e);
-                                    } else {
-                                        let _ = host.state.connections.post_handle_event(
-                                            event.handle,
-                                            ConnectionEvent::FrameSpaceUpdated {
-                                                frame_space: Duration::from_micros(event.frame_space.as_micros()),
-                                                initiator: event.initiator,
-                                                phys: event.phys,
-                                                spacing_types: event.spacing_types,
-                                            },
-                                        );
-                                    }
-                                }
-                                #[cfg(feature = "subrating")]
-                                LeEventKind::LeSubrateChange => {
-                                    let event = unwrap!(LeSubrateChange::from_hci_bytes_complete(event.data));
-                                    if let Err(e) = event.status.to_result() {
-                                        warn!("[host] error in subrate change for {:?}: {:?}", event.handle, e);
-                                    } else {
-                                        let _ = host.state.connections.post_handle_event(
-                                            event.handle,
-                                            ConnectionEvent::SubratingParamsUpdated {
-                                                subrate_factor: event.subrate_factor,
-                                                peripheral_latency: event.peripheral_latency,
-                                                continuation_number: event.continuation_number,
-                                                supervision_timeout: Duration::from_micros(
-                                                    event.supervision_timeout.as_micros(),
-                                                ),
-                                            },
-                                        );
-                                    }
-                                }
-                                LeEventKind::LeConnectionRateChange => {
-                                    let event = unwrap!(LeConnectionRateChange::from_hci_bytes_complete(event.data));
-                                    if let Err(e) = event.status.to_result() {
-                                        warn!("[host] error in connection rate change for {:?}: {:?}", event.handle, e);
-                                    } else {
-                                        let _ = host.state.connections.post_handle_event(
-                                            event.handle,
-                                            ConnectionEvent::ConnectionRateChanged {
-                                                conn_interval: Duration::from_micros(event.conn_interval.as_micros()),
-                                                subrate_factor: event.subrate_factor,
-                                                peripheral_latency: event.peripheral_latency,
-                                                continuation_number: event.continuation_number,
-                                                supervision_timeout: Duration::from_micros(
-                                                    event.supervision_timeout.as_micros(),
-                                                ),
-                                            },
-                                        );
-                                    }
-                                }
-                                LeEventKind::LeRemoteConnectionParameterRequest => {
-                                    let event = unwrap!(LeRemoteConnectionParameterRequest::from_hci_bytes_complete(
-                                        event.data
-                                    ));
-                                    let req = ConnectionParamsRequest::new(
-                                        RequestedConnParams {
-                                            min_connection_interval: Duration::from_micros(
-                                                event.interval_min.as_micros(),
-                                            ),
-                                            max_connection_interval: Duration::from_micros(
-                                                event.interval_max.as_micros(),
-                                            ),
-                                            max_latency: event.max_latency,
-                                            supervision_timeout: Duration::from_micros(event.timeout.as_micros()),
-                                            ..Default::default()
-                                        },
-                                        event.handle,
-                                        None,
-                                        #[cfg(feature = "connection-params-update")]
-                                        false,
-                                    );
-                                    let _ = host
-                                        .state
-                                        .connections
-                                        .post_handle_event(event.handle, ConnectionEvent::RequestConnectionParams(req));
-                                }
-                                #[cfg(feature = "iso")]
-                                LeEventKind::LeCisRequest => {
-                                    let e = unwrap!(LeCisRequest::from_hci_bytes_complete(event.data));
-                                    event_handler.on_cis_request(&e);
-                                }
-                                #[cfg(feature = "iso")]
-                                LeEventKind::LeCisEstablished => {
-                                    let e = unwrap!(LeCisEstablished::from_hci_bytes_complete(event.data));
-                                    event_handler.on_cis_established(&e);
-                                }
-                                _ => {
-                                    warn!("Unknown LE event!");
-                                }
-                            }
-                        }
-                        EventKind::DisconnectionComplete => {
-                            let e = unwrap!(DisconnectionComplete::from_hci_bytes_complete(event.data));
-                            let handle = e.handle;
-                            let reason = if let Err(e) = e.status.to_result() {
-                                info!("[host] disconnection event on handle {}, status: {:?}", handle.raw(), e);
-                                None
-                            } else if let Err(err) = e.reason.to_result() {
-                                info!(
-                                    "[host] disconnection event on handle {}, reason: {:?}",
-                                    handle.raw(),
-                                    err
-                                );
-                                Some(e.reason)
-                            } else {
-                                info!("[host] disconnection event on handle {}", handle.raw());
-                                None
-                            }
-                            .unwrap_or(Status::UNSPECIFIED);
-                            let _ = host.state.connections.disconnected(handle, reason);
-                            let _ = host.state.channels.disconnected(handle);
-                            let mut m = host.state.metrics.borrow_mut();
-                            m.disconnect_events = m.disconnect_events.wrapping_add(1);
-                        }
-                        EventKind::NumberOfCompletedPackets => {
-                            let c = unwrap!(NumberOfCompletedPackets::from_hci_bytes_complete(event.data));
-                            // Explicitly ignoring for now
-                            for entry in c.completed_packets.iter() {
-                                match (entry.handle(), entry.num_completed_packets()) {
-                                    (Ok(handle), Ok(completed)) => {
-                                        let _ = host.state.connections.confirm_sent(handle, completed as usize);
-                                        event_handler.on_packets_completed(completed as usize);
-                                    }
-                                    (Ok(handle), Err(e)) => {
-                                        warn!("[host] error processing completed packets for {:?}: {:?}", handle, e);
-                                    }
-                                    _ => {}
-                                }
-                            }
-                        }
-                        EventKind::Vendor => {
-                            let vendor = unwrap!(Vendor::from_hci_bytes_complete(event.data));
-                            event_handler.on_vendor(&vendor);
-                        }
-                        EventKind::EncryptionChangeV1 | EventKind::EncryptionKeyRefreshComplete => {
-                            host.state.connections.handle_security_hci_event(event)?;
-                        }
-                        // Ignore
-                        _ => {}
+                        return Err(BleHostError::Controller(e));
                     }
                 }
-                #[cfg(feature = "iso")]
-                Ok(ControllerToHostPacket::Iso(packet)) => {
-                    event_handler.on_iso_data(&packet);
-                }
-                // Ignore
-                Ok(_) => {}
-                Err(e) => {
-                    return Err(BleHostError::Controller(e));
-                }
+            };
+            if let Some(handle) = disconnect_handle {
+                let _ = host
+                    .async_command(Disconnect::new(
+                        handle,
+                        DisconnectReason::RemoteDeviceTerminatedConnLowResources,
+                    ))
+                    .await;
+                host.state.connect_command_state.canceled();
             }
         }
     }
