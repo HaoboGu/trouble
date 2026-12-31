@@ -170,12 +170,12 @@ impl Pairing {
     ) -> Result<(), Error> {
         match &mut self.state {
             #[cfg(feature = "central")]
-            State::Central(central) => central.handle_input(input, &mut self.pairing_data, ops),
-            State::Peripheral(peripheral) => peripheral.handle_input(input, &mut self.pairing_data, ops),
+            State::Central(central) => central.handle_input(&input, &mut self.pairing_data, ops),
+            State::Peripheral(peripheral) => peripheral.handle_input(&input, &mut self.pairing_data, ops),
             #[cfg(all(feature = "legacy-pairing", feature = "central"))]
-            State::LegacyCentral(central) => central.handle_input(input, &mut self.pairing_data, ops),
+            State::LegacyCentral(central) => central.handle_input(&input, &mut self.pairing_data, ops),
             #[cfg(feature = "legacy-pairing")]
-            State::LegacyPeripheral(peripheral) => peripheral.handle_input(input, &mut self.pairing_data, ops),
+            State::LegacyPeripheral(peripheral) => peripheral.handle_input(&input, &mut self.pairing_data, ops),
         }
     }
 
