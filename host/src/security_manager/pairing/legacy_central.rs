@@ -1,76 +1,59 @@
-use bt_hci::param::{AddrKind, BdAddr};
-
 use crate::codec::Decode;
 use crate::connection::ConnectionEvent;
 use crate::security_manager::pairing::util::{
-    choose_legacy_pairing_method, make_central_identification_packet, make_encryption_information_packet,
-    make_identity_address_information_packet, make_identity_information_packet, make_pairing_random, prepare_packet,
-    PairingMethod, PassKeyEntryAction,
+    addr_bytes_mso, addr_type_flag, choose_legacy_pairing_method, make_central_identification_packet,
+    make_encryption_information_packet, make_pairing_random, mask_legacy_key, notify_pairing_complete,
+    notify_pairing_failed, prepare_packet, send_irk_distribution, store_identity_address_information,
+    store_identity_information, PairingMethod, PassKeyEntryAction, TransitionOutcome,
 };
 use crate::security_manager::pairing::{Event, Input, PairingData, PairingOps};
 use crate::security_manager::types::{Command, PairingFeatures, PassKey};
 use crate::security_manager::{crypto, Reason};
-use crate::{Address, Error, IdentityResolvingKey, LongTermKey, PacketPool};
+use crate::{Error, LongTermKey, PacketPool};
 
-/// Data needed during the confirm/random exchange phase of legacy pairing.
+/// Sub-step within the legacy confirm/random exchange phase.
+#[derive(Debug, Clone, Copy)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+enum ConfirmStep {
+    PairingResponse,
+    PassKeyInput,
+    OobData,
+    PairingConfirm,
+    PairingRandom,
+}
+
+/// Data owned strictly by [`Pairing::Confirm`] and mutated in place across confirm/random steps.
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
-pub(super) struct ConfirmPhaseData {
-    /// TK: 0 for JustWorks, passkey value for PassKey Entry
+pub(super) struct LegacyConfirm {
+    step: ConfirmStep,
+    /// Stored Sconfirm (or early `PairingConfirm` received before passkey input).
+    peer_confirm: Option<[u8; 16]>,
+    /// TK: 0 for JustWorks, passkey value for PassKey Entry, OOB random for OOB.
     tk: u128,
-    /// Pairing Request command bytes (opcode + 6 feature bytes)
-    preq: [u8; 7],
-    /// Pairing Response command bytes (opcode + 6 feature bytes)
-    pres: [u8; 7],
-    /// Central's random (Mrand)
+    /// Central's random (Mrand).
     local_nonce: u128,
+    /// Pairing Request command bytes (opcode + 6 feature bytes).
+    preq: [u8; 7],
+    /// Pairing Response command bytes (opcode + 6 feature bytes).
+    pres: [u8; 7],
+}
+
+enum ConfirmOutcome {
+    Stay,
+    LinkEncrypted,
 }
 
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub(super) enum Pairing {
-    WaitingPairingResponse {
-        preq: [u8; 7],
-    },
-    WaitingPassKeyInput {
-        confirm_bytes: Option<[u8; size_of::<u128>()]>,
-        preq: [u8; 7],
-        pres: [u8; 7],
-    },
-    WaitingOobData {
-        preq: [u8; 7],
-        pres: [u8; 7],
-    },
-    WaitingPairingConfirm(ConfirmPhaseData),
-    WaitingPairingRandom {
-        confirm_data: ConfirmPhaseData,
-        peer_confirm: u128,
-    },
+    Confirm(LegacyConfirm),
     WaitingLinkEncrypted,
     WaitingIdentitityInformation,
     WaitingIdentitityAddressInformation,
-    ReceivingKeys {
-        phase: u8,
-        received_ltk: LongTermKey,
-    },
+    ReceivingKeys { phase: u8, received_ltk: LongTermKey },
     Success,
     Error(Error),
-}
-
-/// Get address type flag for c1 (0=public, 1=random)
-fn addr_type_flag(addr: &Address) -> u8 {
-    if addr.kind == AddrKind::PUBLIC {
-        0
-    } else {
-        1
-    }
-}
-
-/// Get address bytes in MSO order for c1
-fn addr_bytes_mso(addr: &Address) -> [u8; 6] {
-    let mut bytes = addr.addr.into_inner();
-    bytes.reverse();
-    bytes
 }
 
 impl Pairing {
@@ -92,7 +75,14 @@ impl Pairing {
     /// Create a legacy central state machine from an already-sent PairingRequest.
     /// The LESC central already sent the PairingRequest before discovering the peer doesn't support SC.
     pub(crate) fn from_lesc_switch(preq: [u8; 7]) -> Self {
-        Self::WaitingPairingResponse { preq }
+        Self::Confirm(LegacyConfirm {
+            step: ConfirmStep::PairingResponse,
+            peer_confirm: None,
+            tk: 0,
+            local_nonce: 0,
+            preq,
+            pres: [0; 7],
+        })
     }
 
     pub(crate) fn is_encrypted(&self) -> bool {
@@ -107,221 +97,180 @@ impl Pairing {
 
     // --- FSM core ---
 
+    #[inline(never)]
     pub(super) fn handle_input<P: PacketPool, OPS: PairingOps<P>>(
         &mut self,
-        input: Input<'_>,
+        input: &Input<'_>,
         pairing_data: &mut PairingData,
         ops: &mut OPS,
     ) -> Result<(), Error> {
-        let current = core::mem::replace(self, Self::Error(Error::InvalidState));
-        let next = Self::transition::<P, OPS>(current, input, pairing_data, ops).unwrap_or_else(Self::Error);
-        self.enter(next, pairing_data, ops);
+        match self.transition::<P, OPS>(input, pairing_data, ops) {
+            Ok(TransitionOutcome::Continue) => {}
+            Ok(TransitionOutcome::Success) => {
+                notify_pairing_complete(pairing_data, ops);
+                *self = Self::Success;
+            }
+            Err(err) => {
+                notify_pairing_failed(&err, ops);
+                *self = Self::Error(err);
+            }
+        }
         self.result().unwrap_or(Ok(()))
     }
 
     fn transition<P: PacketPool, OPS: PairingOps<P>>(
-        current: Self,
-        input: Input<'_>,
+        &mut self,
+        input: &Input<'_>,
         pairing_data: &mut PairingData,
         ops: &mut OPS,
-    ) -> Result<Self, Error> {
-        match (current, input) {
-            // --- Command transitions ---
-            (Self::WaitingPairingResponse { preq }, Input::Command(Command::PairingResponse, payload)) => {
-                Self::handle_pairing_response(payload, ops, pairing_data, preq)
+    ) -> Result<TransitionOutcome, Error> {
+        match input {
+            Input::Command(Command::KeypressNotification, _) => return Ok(TransitionOutcome::Continue),
+            Input::Command(Command::PairingFailed, payload) => {
+                let reason = Reason::try_from(payload[0]).unwrap_or(Reason::UnspecifiedReason);
+                warn!("[smp legacy central] Peer sent PairingFailed: {:?}", reason);
+                return Err(Error::Security(reason));
             }
-            (Self::WaitingOobData { preq, pres }, Input::Event(Event::OobDataReceived { local, peer })) => {
-                let tk = u128::from_le_bytes(local.random);
-                let mut confirm_data = ConfirmPhaseData {
-                    tk,
-                    preq,
-                    pres,
-                    local_nonce: 0,
-                };
-                Self::send_mconfirm(ops, pairing_data, &mut confirm_data)?;
-                Ok(Self::WaitingPairingConfirm(confirm_data))
+            _ => {}
+        }
+
+        if let Self::Confirm(confirm) = self {
+            match Self::transition_confirm(confirm, input, pairing_data, ops)? {
+                ConfirmOutcome::Stay => return Ok(TransitionOutcome::Continue),
+                ConfirmOutcome::LinkEncrypted => {
+                    *self = Self::WaitingLinkEncrypted;
+                    return Ok(TransitionOutcome::Continue);
+                }
             }
-            (Self::WaitingPassKeyInput { preq, pres, .. }, Input::Command(Command::PairingConfirm, payload)) => {
-                Self::store_confirm_bytes(payload, preq, pres)
-            }
-            (Self::WaitingPairingConfirm(confirm_data), Input::Command(Command::PairingConfirm, payload)) => {
-                Self::handle_peer_confirm(payload, ops, confirm_data)
-            }
-            (
-                Self::WaitingPairingRandom {
-                    confirm_data,
-                    peer_confirm,
-                },
-                Input::Command(Command::PairingRandom, payload),
-            ) => Self::handle_pairing_random(payload, ops, pairing_data, &confirm_data, peer_confirm),
+        }
+
+        match (&*self, input) {
             (Self::ReceivingKeys { phase: 0, .. }, Input::Command(Command::EncryptionInformation, payload)) => {
-                Self::handle_encryption_information(payload)
+                let ltk = LongTermKey::from_le_bytes((*payload).try_into().map_err(|_| Error::InvalidValue)?);
+                trace!("[smp legacy central] Received LTK from peripheral");
+                *self = Self::ReceivingKeys {
+                    phase: 1,
+                    received_ltk: ltk,
+                };
+                Ok(TransitionOutcome::Continue)
             }
             (
-                Self::ReceivingKeys { phase: 1, received_ltk },
+                &Self::ReceivingKeys { phase: 1, received_ltk },
                 Input::Command(Command::CentralIdentification, payload),
-            ) => Self::handle_central_identification(payload, pairing_data, received_ltk, ops),
+            ) => self.handle_central_identification(payload, pairing_data, received_ltk, ops),
             (Self::WaitingIdentitityInformation, Input::Command(Command::IdentityInformation, payload)) => {
-                Self::handle_identity_information(payload, pairing_data)
+                store_identity_information(payload, pairing_data)?;
+                *self = Self::WaitingIdentitityAddressInformation;
+                Ok(TransitionOutcome::Continue)
             }
             (
                 Self::WaitingIdentitityAddressInformation,
                 Input::Command(Command::IdentityAddressInformation, payload),
-            ) => Self::handle_identity_address_information(payload, pairing_data, ops),
-            (current, Input::Command(Command::KeypressNotification, _)) => Ok(current),
-
-            // --- Event transitions ---
+            ) => {
+                store_identity_address_information(payload, pairing_data)?;
+                if pairing_data.want_bonding() {
+                    Self::send_all_keys(pairing_data, ops)?;
+                }
+                Ok(TransitionOutcome::Success)
+            }
             (Self::WaitingLinkEncrypted, Input::Event(Event::LinkEncryptedResult(true))) => {
-                Self::handle_link_encrypted_success(pairing_data, ops)
+                debug!("[smp legacy central] Link encrypted!");
+                if pairing_data.want_bonding() {
+                    // Receive keys from peripheral first, then send ours
+                    if pairing_data.peer_features.responder_key_distribution.encryption_key() {
+                        *self = Self::ReceivingKeys {
+                            phase: 0,
+                            received_ltk: LongTermKey(0),
+                        };
+                        Ok(TransitionOutcome::Continue)
+                    } else if pairing_data.peer_features.responder_key_distribution.identity_key() {
+                        *self = Self::WaitingIdentitityInformation;
+                        Ok(TransitionOutcome::Continue)
+                    } else {
+                        Self::send_all_keys(pairing_data, ops)?;
+                        Ok(TransitionOutcome::Success)
+                    }
+                } else {
+                    Ok(TransitionOutcome::Success)
+                }
             }
             (Self::WaitingLinkEncrypted, Input::Event(Event::LinkEncryptedResult(false))) => {
                 error!("[smp legacy central] Link encryption failed!");
                 Err(Error::Security(Reason::ConfirmValueFailed))
             }
-            (
-                Self::WaitingPassKeyInput {
-                    confirm_bytes,
-                    preq,
-                    pres,
-                },
-                Input::Event(Event::PassKeyInput(input)),
-            ) => Self::handle_pass_key_input(input, confirm_bytes, preq, pres, ops, pairing_data),
-            (Self::WaitingPassKeyInput { .. }, Input::Event(Event::PassKeyCancel)) => {
-                Err(Error::Security(Reason::PasskeyEntryFailed))
+            (_, Input::Event(Event::PassKeyConfirm | Event::PassKeyCancel | Event::PassKeyInput(_))) => {
+                Ok(TransitionOutcome::Continue)
             }
-            (current, Input::Event(Event::PassKeyConfirm | Event::PassKeyCancel | Event::PassKeyInput(_))) => {
-                Ok(current)
-            }
-            // Handle PairingFailed from peer in any state
-            (_, Input::Command(Command::PairingFailed, payload)) => {
-                let reason = Reason::try_from(payload[0]).unwrap_or(Reason::UnspecifiedReason);
-                warn!("[smp legacy central] Peer sent PairingFailed: {:?}", reason);
-                Err(Error::Security(reason))
-            }
-
-            // --- Catch-all ---
             _ => Err(Error::InvalidState),
         }
     }
 
-    fn enter<P: PacketPool, OPS: PairingOps<P>>(&mut self, next: Self, pairing_data: &PairingData, ops: &mut OPS) {
-        match &next {
-            Self::Error(e) => {
-                if let Err(e) = ops.try_send_connection_event(ConnectionEvent::PairingFailed(e.clone())) {
-                    error!("[smp] Failed to send PairingFailed event: {:?}", e);
-                }
+    fn transition_confirm<P: PacketPool, OPS: PairingOps<P>>(
+        confirm: &mut LegacyConfirm,
+        input: &Input<'_>,
+        pairing_data: &mut PairingData,
+        ops: &mut OPS,
+    ) -> Result<ConfirmOutcome, Error> {
+        match (confirm.step, input) {
+            (ConfirmStep::PairingResponse, Input::Command(Command::PairingResponse, payload)) => {
+                Self::handle_pairing_response(confirm, payload, ops, pairing_data)?;
+                Ok(ConfirmOutcome::Stay)
             }
-            Self::Success => {
-                if let Some(bond) = pairing_data.bond_information.as_ref() {
-                    let pairing_bond = if pairing_data.want_bonding() {
-                        if let Err(e) = ops.try_update_bond_information(bond) {
-                            error!("[smp] Failed to update bond information: {:?}", e);
-                        }
-                        Some(bond.clone())
-                    } else {
-                        None
-                    };
-                    if let Err(e) = ops.try_send_connection_event(ConnectionEvent::PairingComplete {
-                        security_level: bond.security_level,
-                        bond: pairing_bond,
-                    }) {
-                        error!("[smp] Failed to send PairingComplete event: {:?}", e);
-                    }
+            (ConfirmStep::OobData, Input::Event(Event::OobDataReceived { local, .. })) => {
+                confirm.tk = u128::from_le_bytes(local.random);
+                confirm.local_nonce = 0;
+                Self::send_mconfirm(ops, pairing_data, confirm)?;
+                confirm.step = ConfirmStep::PairingConfirm;
+                Ok(ConfirmOutcome::Stay)
+            }
+            (ConfirmStep::PassKeyInput, Input::Command(Command::PairingConfirm, payload)) => {
+                let confirm_bytes: [u8; size_of::<u128>()] = (*payload).try_into().map_err(|_| Error::InvalidValue)?;
+                confirm.peer_confirm = Some(confirm_bytes);
+                Ok(ConfirmOutcome::Stay)
+            }
+            (ConfirmStep::PairingConfirm, Input::Command(Command::PairingConfirm, payload)) => {
+                let peer_confirm: [u8; 16] = (*payload)
+                    .try_into()
+                    .map_err(|_| Error::Security(Reason::InvalidParameters))?;
+                confirm.peer_confirm = Some(peer_confirm);
+                Self::send_mrand(ops, confirm)?;
+                confirm.step = ConfirmStep::PairingRandom;
+                Ok(ConfirmOutcome::Stay)
+            }
+            (ConfirmStep::PairingRandom, Input::Command(Command::PairingRandom, payload)) => {
+                Self::handle_pairing_random(confirm, payload, ops, pairing_data)?;
+                Ok(ConfirmOutcome::LinkEncrypted)
+            }
+            (ConfirmStep::PassKeyInput, Input::Event(Event::PassKeyInput(passkey))) => {
+                confirm.tk = *passkey as u128;
+                confirm.local_nonce = 0;
+                Self::send_mconfirm(ops, pairing_data, confirm)?;
+                if confirm.peer_confirm.is_some() {
+                    Self::send_mrand(ops, confirm)?;
+                    confirm.step = ConfirmStep::PairingRandom;
                 } else {
-                    error!("[smp legacy central] No bond information stored");
+                    confirm.step = ConfirmStep::PairingConfirm;
                 }
+                Ok(ConfirmOutcome::Stay)
             }
-            _ => {}
+            (ConfirmStep::PassKeyInput, Input::Event(Event::PassKeyCancel)) => {
+                Err(Error::Security(Reason::PasskeyEntryFailed))
+            }
+            (_, Input::Event(Event::PassKeyConfirm | Event::PassKeyCancel | Event::PassKeyInput(_))) => {
+                Ok(ConfirmOutcome::Stay)
+            }
+            _ => Err(Error::InvalidState),
         }
-        *self = next;
     }
 
     // --- Transition helpers ---
 
-    fn handle_link_encrypted_success<P: PacketPool, OPS: PairingOps<P>>(
-        pairing_data: &mut PairingData,
-        ops: &mut OPS,
-    ) -> Result<Self, Error> {
-        debug!("[smp legacy central] Link encrypted!");
-        if pairing_data.want_bonding() {
-            // Receive keys from peripheral first, then send ours
-            if pairing_data.peer_features.responder_key_distribution.encryption_key() {
-                Ok(Self::ReceivingKeys {
-                    phase: 0,
-                    received_ltk: LongTermKey(0),
-                })
-            } else if pairing_data.peer_features.responder_key_distribution.identity_key() {
-                Ok(Self::WaitingIdentitityInformation)
-            } else {
-                Self::send_all_keys(pairing_data, ops)
-            }
-        } else {
-            Ok(Self::Success)
-        }
-    }
-
-    fn store_confirm_bytes(payload: &[u8], preq: [u8; 7], pres: [u8; 7]) -> Result<Self, Error> {
-        let confirm_bytes: [u8; size_of::<u128>()] = payload.try_into().map_err(|_| Error::InvalidValue)?;
-        Ok(Self::WaitingPassKeyInput {
-            confirm_bytes: Some(confirm_bytes),
-            preq,
-            pres,
-        })
-    }
-
-    #[inline]
-    fn handle_peer_confirm<P: PacketPool, OPS: PairingOps<P>>(
-        payload: &[u8],
-        ops: &mut OPS,
-        confirm_data: ConfirmPhaseData,
-    ) -> Result<Self, Error> {
-        let peer_confirm = u128::from_le_bytes(
-            payload
-                .try_into()
-                .map_err(|_| Error::Security(Reason::InvalidParameters))?,
-        );
-        Self::send_mrand(ops, &confirm_data)?;
-        Ok(Self::WaitingPairingRandom {
-            confirm_data,
-            peer_confirm,
-        })
-    }
-
-    #[inline]
-    fn handle_pass_key_input<P: PacketPool, OPS: PairingOps<P>>(
-        input: u32,
-        confirm_bytes: Option<[u8; size_of::<u128>()]>,
-        preq: [u8; 7],
-        pres: [u8; 7],
-        ops: &mut OPS,
-        pairing_data: &PairingData,
-    ) -> Result<Self, Error> {
-        let tk = input as u128;
-        let mut confirm_data = ConfirmPhaseData {
-            tk,
-            preq,
-            pres,
-            local_nonce: 0,
-        };
-        Self::send_mconfirm(ops, pairing_data, &mut confirm_data)?;
-        match confirm_bytes {
-            Some(payload) => {
-                let peer_confirm = u128::from_le_bytes(payload);
-                Self::send_mrand(ops, &confirm_data)?;
-                Ok(Self::WaitingPairingRandom {
-                    confirm_data,
-                    peer_confirm,
-                })
-            }
-            None => Ok(Self::WaitingPairingConfirm(confirm_data)),
-        }
-    }
-
     /// Send all initiator key distribution packets at once.
+    #[inline(never)]
     fn send_all_keys<P: PacketPool, OPS: PairingOps<P>>(
-        pairing_data: &mut PairingData,
+        pairing_data: &PairingData,
         ops: &mut OPS,
-    ) -> Result<Self, Error> {
+    ) -> Result<(), Error> {
         // Use peer_features (from PairingResponse) to determine which keys the responder
         // agreed for the initiator to distribute.
         if pairing_data.peer_features.initiator_key_distribution.encryption_key() {
@@ -341,30 +290,25 @@ impl Pairing {
         }
         if pairing_data.peer_features.initiator_key_distribution.identity_key() {
             let irk = ops.local_irk();
-            let packet = make_identity_information_packet(&irk)?;
-            ops.try_send_packet(packet)?;
-            // Send the identity address (public or static random), not the RPA used for pairing.
-            let identity_address = ops.local_identity_address()?;
-            let packet = make_identity_address_information_packet(&identity_address)?;
-            ops.try_send_packet(packet)?;
+            send_irk_distribution(ops, &irk)?;
         }
-        Ok(Self::Success)
+        Ok(())
     }
 
     // --- Protocol helpers ---
 
+    #[inline(never)]
     fn handle_pairing_response<P: PacketPool, OPS: PairingOps<P>>(
+        confirm_data: &mut LegacyConfirm,
         payload: &[u8],
         ops: &mut OPS,
         pairing_data: &mut PairingData,
-        preq: [u8; 7],
-    ) -> Result<Self, Error> {
+    ) -> Result<(), Error> {
         let peer_features = PairingFeatures::decode(payload).map_err(|_| Error::Security(Reason::InvalidParameters))?;
 
         // Store the PairingResponse command bytes for c1
-        let mut pres = [0u8; 7];
-        pres[0] = u8::from(Command::PairingResponse);
-        pres[1..7].copy_from_slice(payload);
+        confirm_data.pres[0] = u8::from(Command::PairingResponse);
+        confirm_data.pres[1..7].copy_from_slice(payload);
 
         pairing_data.peer_features = peer_features;
         pairing_data.pairing_method =
@@ -374,50 +318,40 @@ impl Pairing {
         match pairing_data.pairing_method {
             PairingMethod::OutOfBand => {
                 ops.try_send_connection_event(ConnectionEvent::OobRequest)?;
-                Ok(Self::WaitingOobData { preq, pres })
+                confirm_data.step = ConfirmStep::OobData;
             }
             PairingMethod::PassKeyEntry { central, .. } => {
                 if central == PassKeyEntryAction::Display {
                     let tk = crate::security_manager::crypto::random_passkey() as u128;
                     ops.try_send_connection_event(ConnectionEvent::PassKeyDisplay(PassKey(tk as u32)))?;
-                    let mut confirm_data = ConfirmPhaseData {
-                        tk,
-                        preq,
-                        pres,
-                        local_nonce: 0,
-                    };
-                    Self::send_mconfirm(ops, pairing_data, &mut confirm_data)?;
-                    Ok(Self::WaitingPairingConfirm(confirm_data))
+                    confirm_data.tk = tk;
+                    confirm_data.local_nonce = 0;
+                    Self::send_mconfirm(ops, pairing_data, confirm_data)?;
+                    confirm_data.step = ConfirmStep::PairingConfirm;
                 } else {
                     ops.try_send_connection_event(ConnectionEvent::PassKeyInput)?;
-                    Ok(Self::WaitingPassKeyInput {
-                        confirm_bytes: None,
-                        preq,
-                        pres,
-                    })
+                    confirm_data.step = ConfirmStep::PassKeyInput;
                 }
             }
             PairingMethod::JustWorks => {
-                let mut confirm_data = ConfirmPhaseData {
-                    tk: 0,
-                    preq,
-                    pres,
-                    local_nonce: 0,
-                };
-                Self::send_mconfirm(ops, pairing_data, &mut confirm_data)?;
-                Ok(Self::WaitingPairingConfirm(confirm_data))
+                confirm_data.tk = 0;
+                confirm_data.local_nonce = 0;
+                Self::send_mconfirm(ops, pairing_data, confirm_data)?;
+                confirm_data.step = ConfirmStep::PairingConfirm;
             }
             PairingMethod::NumericComparison => {
                 // Should not happen in legacy pairing
-                Err(Error::Security(Reason::AuthenticationRequirements))
+                return Err(Error::Security(Reason::AuthenticationRequirements));
             }
         }
+        Ok(())
     }
 
+    #[inline(never)]
     fn send_mconfirm<P: PacketPool, OPS: PairingOps<P>>(
         ops: &mut OPS,
         pairing_data: &PairingData,
-        confirm_data: &mut ConfirmPhaseData,
+        confirm_data: &mut LegacyConfirm,
     ) -> Result<(), Error> {
         let mut mrand_bytes = [0u8; 16];
         embassy_crypto::rng_fill_bytes(&mut mrand_bytes);
@@ -443,23 +377,19 @@ impl Pairing {
         Ok(())
     }
 
-    fn send_mrand<P: PacketPool, OPS: PairingOps<P>>(
-        ops: &mut OPS,
-        confirm_data: &ConfirmPhaseData,
-    ) -> Result<(), Error> {
+    fn send_mrand<P: PacketPool, OPS: PairingOps<P>>(ops: &mut OPS, confirm_data: &LegacyConfirm) -> Result<(), Error> {
         let packet = make_pairing_random(&crypto::Nonce(confirm_data.local_nonce))?;
         ops.try_send_packet(packet)?;
         Ok(())
     }
 
-    #[inline]
+    #[inline(never)]
     fn handle_pairing_random<P: PacketPool, OPS: PairingOps<P>>(
+        confirm_data: &LegacyConfirm,
         payload: &[u8],
         ops: &mut OPS,
         pairing_data: &mut PairingData,
-        confirm_data: &ConfirmPhaseData,
-        peer_confirm: u128,
-    ) -> Result<Self, Error> {
+    ) -> Result<(), Error> {
         let srand_le: [u8; 16] = payload
             .try_into()
             .map_err(|_| Error::Security(Reason::InvalidParameters))?;
@@ -476,23 +406,14 @@ impl Pairing {
             &addr_bytes_mso(&pairing_data.peer_address),
         );
 
+        let peer_confirm = u128::from_le_bytes(confirm_data.peer_confirm.ok_or(Error::InvalidState)?);
         if expected_sconfirm != peer_confirm {
             error!("[smp legacy central] Confirm value mismatch");
             return Err(Error::Security(Reason::ConfirmValueFailed));
         }
 
         let stk = crypto::s1(confirm_data.tk, peer_nonce, confirm_data.local_nonce);
-
-        let negotiated_key_size = core::cmp::min(
-            pairing_data.peer_features.maximum_encryption_key_size,
-            pairing_data.local_features.maximum_encryption_key_size,
-        );
-        let masked_stk = if negotiated_key_size >= 16 {
-            stk
-        } else {
-            stk & ((1u128 << (negotiated_key_size as u32 * 8)) - 1)
-        };
-        let stk = LongTermKey(masked_stk);
+        let (stk, negotiated_key_size) = mask_legacy_key(stk, pairing_data);
 
         let bond = ops.try_enable_encryption(
             &stk,
@@ -503,25 +424,17 @@ impl Pairing {
             negotiated_key_size,
         )?;
         pairing_data.bond_information = Some(bond);
-
-        Ok(Self::WaitingLinkEncrypted)
+        Ok(())
     }
 
-    fn handle_encryption_information(payload: &[u8]) -> Result<Self, Error> {
-        let ltk = LongTermKey::from_le_bytes(payload.try_into().map_err(|_| Error::InvalidValue)?);
-        trace!("[smp legacy central] Received LTK from peripheral");
-        Ok(Self::ReceivingKeys {
-            phase: 1,
-            received_ltk: ltk,
-        })
-    }
-
+    #[inline(never)]
     fn handle_central_identification<P: PacketPool, OPS: PairingOps<P>>(
+        &mut self,
         payload: &[u8],
         pairing_data: &mut PairingData,
         received_ltk: LongTermKey,
         ops: &mut OPS,
-    ) -> Result<Self, Error> {
+    ) -> Result<TransitionOutcome, Error> {
         if payload.len() < 10 {
             return Err(Error::Security(Reason::InvalidParameters));
         }
@@ -530,17 +443,10 @@ impl Pairing {
         rand.copy_from_slice(&payload[2..10]);
 
         // Update bond with the peripheral's distributed keys
+        let (masked_ltk, _) = mask_legacy_key(received_ltk.0, pairing_data);
         let want_bonding = pairing_data.want_bonding();
         if let Some(ref mut bond) = pairing_data.bond_information {
-            let negotiated_key_size = core::cmp::min(
-                pairing_data.peer_features.maximum_encryption_key_size,
-                pairing_data.local_features.maximum_encryption_key_size,
-            );
-            bond.ltk = if negotiated_key_size >= 16 {
-                received_ltk
-            } else {
-                LongTermKey(received_ltk.0 & ((1u128 << (negotiated_key_size as u32 * 8)) - 1))
-            };
+            bond.ltk = masked_ltk;
             bond.ediv = ediv;
             bond.rand = rand;
             bond.is_bonded = want_bonding;
@@ -548,56 +454,18 @@ impl Pairing {
 
         trace!("[smp legacy central] Received EDIV/Rand from peripheral");
         if pairing_data.peer_features.responder_key_distribution.identity_key() {
-            Ok(Self::WaitingIdentitityInformation)
+            *self = Self::WaitingIdentitityInformation;
+            Ok(TransitionOutcome::Continue)
         } else {
-            Self::send_all_keys(pairing_data, ops)
-        }
-    }
-
-    fn handle_identity_information(payload: &[u8], pairing_data: &mut PairingData) -> Result<Self, Error> {
-        let irk = IdentityResolvingKey::new(u128::from_le_bytes(
-            payload.try_into().map_err(|_| Error::InvalidValue)?,
-        ));
-        if let Some(ref mut bond) = &mut pairing_data.bond_information {
-            bond.identity.irk = irk;
-        }
-        trace!("[smp legacy central] Received IRK");
-        Ok(Self::WaitingIdentitityAddressInformation)
-    }
-
-    fn handle_identity_address_information<P: PacketPool, OPS: PairingOps<P>>(
-        payload: &[u8],
-        pairing_data: &mut PairingData,
-        ops: &mut OPS,
-    ) -> Result<Self, Error> {
-        let addr_type = payload[0];
-        let kind = if addr_type == 0 {
-            AddrKind::PUBLIC
-        } else if addr_type == 1 {
-            AddrKind::RANDOM
-        } else {
-            return Err(Error::InvalidValue);
-        };
-        let addr = BdAddr::new(payload[1..7].try_into().map_err(|_| Error::InvalidValue)?);
-        pairing_data.peer_address = Address::new(kind, addr);
-
-        if let Some(ref mut bond) = &mut pairing_data.bond_information {
-            bond.identity.addr = Address::new(kind, addr);
-        }
-
-        trace!("[smp legacy central] Received identity address {:?}", addr);
-
-        if pairing_data.want_bonding() {
-            Self::send_all_keys(pairing_data, ops)
-        } else {
-            Ok(Self::Success)
+            Self::send_all_keys(pairing_data, ops)?;
+            Ok(TransitionOutcome::Success)
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::Pairing;
+    use super::{ConfirmStep, LegacyConfirm, Pairing};
     use crate::codec::Encode;
     use crate::security_manager::types::{AuthReq, BondingFlag, Command, PairingFeatures};
     use crate::{Address, IoCapabilities};
@@ -617,6 +485,12 @@ mod tests {
         local_features.encode(&mut preq[1..]).unwrap();
 
         let pairing = Pairing::from_lesc_switch(preq);
-        assert!(matches!(pairing, Pairing::WaitingPairingResponse { .. }));
+        assert!(matches!(
+            pairing,
+            Pairing::Confirm(LegacyConfirm {
+                step: ConfirmStep::PairingResponse,
+                ..
+            })
+        ));
     }
 }

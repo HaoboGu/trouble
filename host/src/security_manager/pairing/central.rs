@@ -1,23 +1,54 @@
 use crate::codec::{Decode, Encode};
 use crate::connection::{ConnectionEvent, SecurityLevel};
-use crate::security_manager::crypto::{Confirm, DHKey, MacKey, Nonce, PublicKey, PublicKeyX, SecretKey};
+use crate::security_manager::crypto::{Confirm, DHKey, MacKey, Nonce, PublicKey, PublicKeyX};
 use crate::security_manager::pairing::util::{
-    choose_pairing_method, make_confirm_packet, make_dhkey_check_packet, make_pairing_random, make_public_key_packet,
-    prepare_packet, PairingMethod, PassKeyEntryAction,
+    choose_pairing_method, make_confirm_packet, make_dhkey_check_packet, notify_pairing_complete,
+    notify_pairing_failed, prepare_packet, send_irk_distribution, send_nonce, send_public_key,
+    store_identity_address_information, store_identity_information, verify_peer_oob_confirm, PairingMethod,
+    PassKeyEntryAction, TransitionOutcome,
 };
 use crate::security_manager::pairing::{Event, Input, PairingData, PairingOps};
 use crate::security_manager::types::{AuthReq, BondingFlag, Command, PairingFeatures, UseOutOfBand};
 use crate::security_manager::{PassKey, Reason};
 use crate::{Error, IoCapabilities, LongTermKey, PacketPool};
 
-/// EC key and comparison phase data carried through LESC step variants.
+/// Sub-step within LESC Phase 2 (authentication), where [`LescAuth`] is guaranteed
+/// by the type system to exist and is mutated in place.
+#[derive(Debug, Clone, Copy)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+enum AuthStep {
+    // Numeric comparison
+    NumericComparisonConfirm,
+    NumericComparisonRandom,
+    NumericComparisonResult,
+    // Pass key entry
+    PassKeyInput,
+    PassKeyEntryConfirm { round: u8 },
+    PassKeyEntryRandom { round: u8 },
+    // OOB
+    OobData,
+    OobRandom,
+}
+
+/// Phase-specific 16-byte value buffered inside [`LescAuth`].
+#[derive(Debug, Clone, Copy)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+enum AuthBuffer {
+    None,
+    /// Peer's confirm value during numeric comparison / passkey entry.
+    Confirm([u8; 16]),
+    /// Early `PairingConfirm` received before user entered the passkey.
+    EarlyPassKeyConfirm([u8; 16]),
+}
+
+/// EC key and comparison phase data owned strictly by [`Pairing::Auth`].
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
-struct LescPhaseData {
-    local_public_key_x: PublicKeyX,
+pub(super) struct LescAuth {
+    step: AuthStep,
+    buffer: AuthBuffer,
     peer_public_key_x: PublicKeyX,
     dh_key: DHKey,
-    confirm: Confirm,
     local_nonce: Nonce,
     peer_nonce: Nonce,
     local_secret_ra: u128,
@@ -27,7 +58,7 @@ struct LescPhaseData {
 /// Data carried through the DH key check phase.
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
-struct DhKeyCheckData {
+pub(super) struct DhKeyCheckData {
     mac_key: MacKey,
     ltk: LongTermKey,
     local_nonce: Nonce,
@@ -35,38 +66,21 @@ struct DhKeyCheckData {
     local_secret_ra: u128,
 }
 
+enum AuthOutcome {
+    Stay,
+    SendDhKeyEa,
+}
+
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
-enum Step {
+pub(super) enum Pairing {
     Idle,
     WaitingPairingResponse,
-    WaitingPublicKey {
-        private_key: SecretKey,
-        local_public_key: PublicKey,
-    },
-    // Numeric comparison
-    WaitingNumericComparisonConfirm(LescPhaseData),
-    WaitingNumericComparisonRandom(LescPhaseData),
-    WaitingNumericComparisonResult(LescPhaseData),
-    // Pass key entry
-    WaitingPassKeyInput {
-        phase_data: LescPhaseData,
-        confirm_bytes: Option<[u8; size_of::<u128>()]>,
-    },
-    WaitingPassKeyEntryConfirm {
-        phase_data: LescPhaseData,
-        round: i32,
-    },
-    WaitingPassKeyEntryRandom {
-        phase_data: LescPhaseData,
-        round: i32,
-    },
-    // OOB
-    WaitingOobData(LescPhaseData),
-    WaitingOobRandom(LescPhaseData),
+    WaitingPublicKey,
+    Auth(LescAuth),
     WaitingDHKeyEb(DhKeyCheckData),
     WaitingLinkEncrypted,
-    WaitingBondedLinkEncryption,
+    WaitingBondedLinkEncryption { user_initiated: bool },
     WaitingIdentitityInformation,
     WaitingIdentitityAddressInformation,
     BondLost,
@@ -74,38 +88,25 @@ enum Step {
     Error(Error),
 }
 
-#[derive(Debug)]
-#[cfg_attr(feature = "defmt", derive(defmt::Format))]
-pub(super) struct Pairing {
-    current_step: Step,
-    user_initiated: bool,
-}
-
 impl Pairing {
     pub fn result(&self) -> Option<Result<(), Error>> {
-        match &self.current_step {
-            Step::Success => Some(Ok(())),
-            Step::BondLost => Some(Err(Error::Security(Reason::KeyRejected))),
-            Step::Error(e) => Some(Err(e.clone())),
+        match self {
+            Self::Success => Some(Ok(())),
+            Self::BondLost => Some(Err(Error::Security(Reason::KeyRejected))),
+            Self::Error(e) => Some(Err(e.clone())),
             _ => None,
         }
     }
 
     pub(crate) fn mark_timeout(&mut self) {
-        if matches!(
-            &self.current_step,
-            Step::Idle | Step::BondLost | Step::Success | Step::Error(_)
-        ) {
+        if matches!(self, Self::Idle | Self::BondLost | Self::Success | Self::Error(_)) {
             return;
         }
-        self.current_step = Step::Error(Error::Timeout);
+        *self = Self::Error(Error::Timeout);
     }
 
     pub(crate) fn new_idle() -> Pairing {
-        Self {
-            current_step: Step::Idle,
-            user_initiated: false,
-        }
+        Self::Idle
     }
 
     fn send_pairing_request<P: PacketPool, OPS: PairingOps<P>>(
@@ -152,202 +153,219 @@ impl Pairing {
                 .responder_key_distribution
                 .set_identity_key();
         }
-        let current_step = if let Some(bond) = ops.try_enable_bonded_encryption()? {
+        if let Some(bond) = ops.try_enable_bonded_encryption()? {
             pairing_data.bond_information = Some(bond);
-            Step::WaitingBondedLinkEncryption
+            Ok(Self::WaitingBondedLinkEncryption { user_initiated })
         } else {
             Self::send_pairing_request(pairing_data, ops)?;
-            Step::WaitingPairingResponse
-        };
-        Ok(Self {
-            current_step,
-            user_initiated,
-        })
+            Ok(Self::WaitingPairingResponse)
+        }
     }
 
     pub(crate) fn is_waiting_bonded_encryption(&self) -> bool {
-        matches!(self.current_step, Step::WaitingBondedLinkEncryption)
+        matches!(self, Self::WaitingBondedLinkEncryption { .. })
     }
 
     pub(crate) fn is_encrypted(&self) -> bool {
-        if matches!(&self.current_step, Step::Success) {
-            return true;
-        }
-        if matches!(
-            &self.current_step,
-            Step::WaitingIdentitityInformation | Step::WaitingIdentitityAddressInformation
-        ) {
-            return true;
-        }
-        false
+        matches!(
+            self,
+            Self::WaitingIdentitityInformation | Self::WaitingIdentitityAddressInformation | Self::Success
+        )
     }
 
     // --- FSM core ---
 
+    #[inline(never)]
     pub(super) fn handle_input<P: PacketPool, OPS: PairingOps<P>>(
         &mut self,
-        input: Input<'_>,
+        input: &Input<'_>,
         pairing_data: &mut PairingData,
         ops: &mut OPS,
     ) -> Result<(), Error> {
-        let current = core::mem::replace(&mut self.current_step, Step::Error(Error::InvalidState));
-        let next = self
-            .transition::<P, OPS>(current, input, pairing_data, ops)
-            .unwrap_or_else(Step::Error);
-        self.enter(next, pairing_data, ops);
+        match self.transition::<P, OPS>(input, pairing_data, ops) {
+            Ok(TransitionOutcome::Continue) => {}
+            Ok(TransitionOutcome::Success) => {
+                notify_pairing_complete(pairing_data, ops);
+                *self = Self::Success;
+            }
+            Err(err) => {
+                notify_pairing_failed(&err, ops);
+                *self = Self::Error(err);
+            }
+        }
         self.result().unwrap_or(Ok(()))
     }
 
     fn transition<P: PacketPool, OPS: PairingOps<P>>(
-        &self,
-        current: Step,
-        input: Input<'_>,
+        &mut self,
+        input: &Input<'_>,
         pairing_data: &mut PairingData,
         ops: &mut OPS,
-    ) -> Result<Step, Error> {
-        match (current, input) {
-            // --- Command transitions ---
-            (Step::Idle, Input::Command(Command::SecurityRequest, payload)) => {
-                Self::handle_security_request(payload, pairing_data, ops)
+    ) -> Result<TransitionOutcome, Error> {
+        match input {
+            Input::Command(Command::KeypressNotification, _) => return Ok(TransitionOutcome::Continue),
+            Input::Command(Command::PairingFailed, payload) => {
+                let reason = Reason::try_from(payload[0]).unwrap_or(Reason::UnspecifiedReason);
+                warn!("[smp central] Peer sent PairingFailed: {:?}", reason);
+                return Err(Error::Security(reason));
             }
-            (Step::WaitingPairingResponse, Input::Command(Command::SecurityRequest, _)) => {
-                // SM test spec SM/CEN/PIS/BV-03-C: ignore security requests while waiting for pairing response
-                Ok(Step::WaitingPairingResponse)
-            }
-            (Step::WaitingPairingResponse, Input::Command(Command::PairingResponse, payload)) => {
-                Self::handle_pairing_response_and_send_key(payload, pairing_data, ops)
-            }
-            (
-                Step::WaitingPublicKey {
-                    private_key,
-                    local_public_key,
-                },
-                Input::Command(Command::PairingPublicKey, payload),
-            ) => Self::handle_public_key_and_choose_method(payload, private_key, local_public_key, pairing_data, ops),
-            (Step::WaitingNumericComparisonConfirm(phase_data), Input::Command(Command::PairingConfirm, payload)) => {
-                Self::handle_confirm_and_send_nonce(payload, phase_data, ops)
-            }
-            (Step::WaitingNumericComparisonRandom(phase_data), Input::Command(Command::PairingRandom, payload)) => {
-                Self::handle_numeric_compare_random(payload, phase_data, pairing_data, ops)
-            }
-            (
-                Step::WaitingPassKeyInput {
-                    phase_data,
-                    confirm_bytes: _,
-                },
-                Input::Command(Command::PairingConfirm, payload),
-            ) => Self::store_pass_key_confirm_bytes(payload, phase_data),
-            (
-                Step::WaitingPassKeyEntryConfirm { phase_data, round },
-                Input::Command(Command::PairingConfirm, payload),
-            ) => Self::handle_pass_key_entry_confirm(payload, phase_data, round, ops),
-            (
-                Step::WaitingPassKeyEntryRandom { phase_data, round },
-                Input::Command(Command::PairingRandom, payload),
-            ) => Self::handle_pass_key_entry_random(payload, phase_data, round, pairing_data, ops),
-            (Step::WaitingOobRandom(phase_data), Input::Command(Command::PairingRandom, payload)) => {
-                Self::handle_oob_random(payload, phase_data, pairing_data, ops)
-            }
-            (Step::WaitingDHKeyEb(check_data), Input::Command(Command::PairingDhKeyCheck, payload)) => {
-                Self::handle_dhkey_eb_command(payload, &check_data, pairing_data, ops)
-            }
-            (Step::WaitingIdentitityInformation, Input::Command(Command::IdentityInformation, payload)) => {
-                Self::handle_identity_information(payload, pairing_data)
-            }
-            (
-                Step::WaitingIdentitityAddressInformation,
-                Input::Command(Command::IdentityAddressInformation, payload),
-            ) => Self::handle_identity_address_information(payload, pairing_data, ops),
-            (current, Input::Command(Command::KeypressNotification, _)) => Ok(current),
+            _ => {}
+        }
 
-            // --- Event transitions ---
-            (Step::WaitingOobData(phase_data), Input::Event(Event::OobDataReceived { local, peer })) => {
-                Self::handle_oob_data_received(local, peer, phase_data, pairing_data, ops)
+        if let Self::Auth(auth) = self {
+            match Self::transition_auth(auth, input, pairing_data, ops)? {
+                AuthOutcome::Stay => return Ok(TransitionOutcome::Continue),
+                AuthOutcome::SendDhKeyEa => {
+                    self.send_dhkey_ea_and_transition(ops, pairing_data)?;
+                    return Ok(TransitionOutcome::Continue);
+                }
             }
-            (Step::WaitingLinkEncrypted, Input::Event(Event::LinkEncryptedResult(true))) => {
+        }
+
+        match (&*self, input) {
+            // --- Phase 1: security request, pairing response, public key ---
+            (Self::Idle, Input::Command(Command::SecurityRequest, payload)) => {
+                self.handle_security_request(payload, pairing_data, ops)?;
+                Ok(TransitionOutcome::Continue)
+            }
+            (Self::WaitingPairingResponse, Input::Command(Command::SecurityRequest, _)) => {
+                // SM test spec SM/CEN/PIS/BV-03-C: ignore security requests while waiting for pairing response
+                Ok(TransitionOutcome::Continue)
+            }
+            (Self::WaitingPairingResponse, Input::Command(Command::PairingResponse, payload)) => {
+                Self::handle_pairing_response_and_send_key(payload, pairing_data, ops)?;
+                *self = Self::WaitingPublicKey;
+                Ok(TransitionOutcome::Continue)
+            }
+            (Self::WaitingPublicKey, Input::Command(Command::PairingPublicKey, payload)) => {
+                self.handle_public_key_and_choose_method(payload, pairing_data, ops)?;
+                Ok(TransitionOutcome::Continue)
+            }
+
+            // --- Phase 2b: DHKey check Eb ---
+            (Self::WaitingDHKeyEb(check_data), Input::Command(Command::PairingDhKeyCheck, payload)) => {
+                Self::handle_dhkey_eb(payload, ops, pairing_data, check_data)?;
+                *self = Self::WaitingLinkEncrypted;
+                Ok(TransitionOutcome::Continue)
+            }
+
+            // --- Phase 3: link encryption & identity key distribution ---
+            (Self::WaitingLinkEncrypted, Input::Event(Event::LinkEncryptedResult(true))) => {
                 debug!("Link encrypted!");
                 if pairing_data.peer_features.responder_key_distribution.identity_key() {
-                    Ok(Step::WaitingIdentitityInformation)
+                    *self = Self::WaitingIdentitityInformation;
+                    Ok(TransitionOutcome::Continue)
                 } else {
                     Self::send_initiator_keys(pairing_data, ops)
                 }
             }
-            (Step::WaitingLinkEncrypted, Input::Event(Event::LinkEncryptedResult(false))) => {
+            (Self::WaitingLinkEncrypted, Input::Event(Event::LinkEncryptedResult(false))) => {
                 error!("Link encryption failed!");
                 Err(Error::Security(Reason::KeyRejected))
             }
-            (Step::WaitingBondedLinkEncryption, Input::Event(Event::LinkEncryptedResult(true))) => {
+            (Self::WaitingBondedLinkEncryption { .. }, Input::Event(Event::LinkEncryptedResult(true))) => {
                 debug!("Link encrypted using bonded key!");
-                Ok(Step::Success)
-            }
-            (Step::WaitingBondedLinkEncryption, Input::Event(Event::LinkEncryptedResult(false))) => {
-                Self::handle_bonded_encryption_failed(self.user_initiated, pairing_data, ops)
-            }
-            (Step::WaitingNumericComparisonResult(phase_data), Input::Event(Event::PassKeyConfirm)) => {
-                Self::send_dhkey_ea_and_transition(ops, pairing_data, &phase_data)
-            }
-            (Step::WaitingNumericComparisonResult(_), Input::Event(Event::PassKeyCancel)) => {
-                Err(Error::Security(Reason::NumericComparisonFailed))
+                Ok(TransitionOutcome::Success)
             }
             (
-                Step::WaitingPassKeyInput {
-                    phase_data,
-                    confirm_bytes,
-                },
-                Input::Event(Event::PassKeyInput(input)),
-            ) => Self::handle_pass_key_input(input, phase_data, confirm_bytes, ops),
-            (current, Input::Event(Event::PassKeyConfirm | Event::PassKeyCancel)) => Ok(current),
-            // Handle PairingFailed from peer in any state
-            (_, Input::Command(Command::PairingFailed, payload)) => {
-                let reason = Reason::try_from(payload[0]).unwrap_or(Reason::UnspecifiedReason);
-                warn!("[smp central] Peer sent PairingFailed: {:?}", reason);
-                Err(Error::Security(reason))
+                &Self::WaitingBondedLinkEncryption { user_initiated },
+                Input::Event(Event::LinkEncryptedResult(false)),
+            ) => {
+                self.handle_bonded_encryption_failed(user_initiated, pairing_data, ops)?;
+                Ok(TransitionOutcome::Continue)
             }
-
-            // --- Catch-all ---
+            (Self::WaitingIdentitityInformation, Input::Command(Command::IdentityInformation, payload)) => {
+                store_identity_information(payload, pairing_data)?;
+                *self = Self::WaitingIdentitityAddressInformation;
+                Ok(TransitionOutcome::Continue)
+            }
+            (
+                Self::WaitingIdentitityAddressInformation,
+                Input::Command(Command::IdentityAddressInformation, payload),
+            ) => {
+                store_identity_address_information(payload, pairing_data)?;
+                // Now send initiator's keys (initiator distributes second per BLE spec)
+                Self::send_initiator_keys(pairing_data, ops)
+            }
+            (_, Input::Event(Event::PassKeyConfirm | Event::PassKeyCancel)) => Ok(TransitionOutcome::Continue),
             _ => Err(Error::InvalidState),
         }
     }
 
-    fn enter<P: PacketPool, OPS: PairingOps<P>>(&mut self, next: Step, pairing_data: &PairingData, ops: &mut OPS) {
-        match &next {
-            Step::Error(e) => {
-                if let Err(e) = ops.try_send_connection_event(ConnectionEvent::PairingFailed(e.clone())) {
-                    error!("[smp] Failed to send PairingFailed event: {:?}", e);
-                }
+    fn transition_auth<P: PacketPool, OPS: PairingOps<P>>(
+        auth: &mut LescAuth,
+        input: &Input<'_>,
+        pairing_data: &PairingData,
+        ops: &mut OPS,
+    ) -> Result<AuthOutcome, Error> {
+        match (auth.step, input) {
+            (AuthStep::NumericComparisonConfirm, Input::Command(Command::PairingConfirm, payload)) => {
+                let confirm: [u8; 16] = (*payload).try_into().map_err(|_| Error::InvalidValue)?;
+                auth.buffer = AuthBuffer::Confirm(confirm);
+                auth.local_nonce = Nonce::new();
+                send_nonce(ops, &auth.local_nonce)?;
+                auth.step = AuthStep::NumericComparisonRandom;
+                Ok(AuthOutcome::Stay)
             }
-            Step::Success => {
-                if let Some(bond) = pairing_data.bond_information.as_ref() {
-                    let pairing_bond = if pairing_data.want_bonding() {
-                        if let Err(e) = ops.try_update_bond_information(bond) {
-                            error!("[smp] Failed to update bond information: {:?}", e);
-                        }
-                        Some(bond.clone())
-                    } else {
-                        None
-                    };
-                    if let Err(e) = ops.try_send_connection_event(ConnectionEvent::PairingComplete {
-                        security_level: bond.security_level,
-                        bond: pairing_bond,
-                    }) {
-                        error!("[smp] Failed to send PairingComplete event: {:?}", e);
-                    }
+            (AuthStep::NumericComparisonRandom, Input::Command(Command::PairingRandom, payload)) => {
+                Self::handle_numeric_compare_random(auth, payload, pairing_data, ops)
+            }
+            (AuthStep::PassKeyInput, Input::Command(Command::PairingConfirm, payload)) => {
+                let confirm_bytes: [u8; size_of::<u128>()] = (*payload).try_into().map_err(|_| Error::InvalidValue)?;
+                auth.buffer = AuthBuffer::EarlyPassKeyConfirm(confirm_bytes);
+                Ok(AuthOutcome::Stay)
+            }
+            (AuthStep::PassKeyEntryConfirm { round }, Input::Command(Command::PairingConfirm, payload)) => {
+                let confirm: [u8; 16] = (*payload).try_into().map_err(|_| Error::InvalidValue)?;
+                auth.buffer = AuthBuffer::Confirm(confirm);
+                send_nonce(ops, &auth.local_nonce)?;
+                auth.step = AuthStep::PassKeyEntryRandom { round };
+                Ok(AuthOutcome::Stay)
+            }
+            (AuthStep::PassKeyEntryRandom { round }, Input::Command(Command::PairingRandom, payload)) => {
+                Self::handle_pass_key_entry_random(auth, payload, round, ops)
+            }
+            (AuthStep::OobRandom, Input::Command(Command::PairingRandom, payload)) => {
+                auth.peer_nonce = Nonce(u128::from_le_bytes(
+                    (*payload).try_into().map_err(|_| Error::InvalidValue)?,
+                ));
+                Ok(AuthOutcome::SendDhKeyEa)
+            }
+            (AuthStep::OobData, Input::Event(Event::OobDataReceived { local, peer })) => {
+                Self::handle_oob_data_received(auth, local, peer, pairing_data, ops)?;
+                Ok(AuthOutcome::Stay)
+            }
+            (AuthStep::NumericComparisonResult, Input::Event(Event::PassKeyConfirm)) => Ok(AuthOutcome::SendDhKeyEa),
+            (AuthStep::NumericComparisonResult, Input::Event(Event::PassKeyCancel)) => {
+                Err(Error::Security(Reason::NumericComparisonFailed))
+            }
+            (AuthStep::PassKeyInput, Input::Event(Event::PassKeyInput(passkey))) => {
+                auth.local_secret_ra = *passkey as u128;
+                auth.peer_secret_rb = auth.local_secret_ra;
+                Self::send_pass_key_confirm(0, auth, ops)?;
+                if let AuthBuffer::EarlyPassKeyConfirm(confirm) = auth.buffer {
+                    auth.buffer = AuthBuffer::Confirm(confirm);
+                    send_nonce(ops, &auth.local_nonce)?;
+                    auth.step = AuthStep::PassKeyEntryRandom { round: 0 };
                 } else {
-                    error!("[smp] No bond information stored");
+                    auth.step = AuthStep::PassKeyEntryConfirm { round: 0 };
                 }
+                Ok(AuthOutcome::Stay)
             }
-            _ => {}
+            (_, Input::Event(Event::PassKeyConfirm | Event::PassKeyCancel)) => Ok(AuthOutcome::Stay),
+            _ => Err(Error::InvalidState),
         }
-        self.current_step = next;
     }
 
     // --- Transition helpers ---
 
+    #[inline(never)]
     fn handle_security_request<P: PacketPool, OPS: PairingOps<P>>(
+        &mut self,
         payload: &[u8],
         pairing_data: &mut PairingData,
         ops: &mut OPS,
-    ) -> Result<Step, Error> {
+    ) -> Result<(), Error> {
         let peer_auth_req = AuthReq::from(payload[0]);
         let peer_requests_mitm = peer_auth_req.man_in_the_middle();
 
@@ -395,232 +413,19 @@ impl Pairing {
                 return Err(Error::Security(Reason::PairingNotSupported));
             };
             pairing_data.bond_information = Some(bond);
-            Ok(Step::WaitingBondedLinkEncryption)
+            *self = Self::WaitingBondedLinkEncryption { user_initiated: false };
         } else {
             Self::send_pairing_request(pairing_data, ops)?;
-            Ok(Step::WaitingPairingResponse)
+            *self = Self::WaitingPairingResponse;
         }
+        Ok(())
     }
 
+    #[inline(never)]
     fn handle_pairing_response_and_send_key<P: PacketPool, OPS: PairingOps<P>>(
         payload: &[u8],
         pairing_data: &mut PairingData,
         ops: &mut OPS,
-    ) -> Result<Step, Error> {
-        Self::handle_pairing_response(payload, ops, pairing_data)?;
-        let secret_key = ops.secret_key().clone();
-        let public_key = *ops.public_key();
-        Self::send_public_key(ops, &public_key)?;
-        Ok(Step::WaitingPublicKey {
-            private_key: secret_key,
-            local_public_key: public_key,
-        })
-    }
-
-    #[inline]
-    fn handle_public_key_and_choose_method<P: PacketPool, OPS: PairingOps<P>>(
-        payload: &[u8],
-        private_key: SecretKey,
-        local_public_key: PublicKey,
-        pairing_data: &mut PairingData,
-        ops: &mut OPS,
-    ) -> Result<Step, Error> {
-        let peer_public_key = PublicKey::from_bytes(payload);
-        let dh_key = private_key
-            .dh_key(peer_public_key, &local_public_key)
-            .ok_or(Error::Security(Reason::DHKeyCheckFailed))?;
-
-        let mut phase_data = LescPhaseData {
-            local_public_key_x: *local_public_key.x(),
-            peer_public_key_x: *peer_public_key.x(),
-            dh_key,
-            confirm: Confirm(0),
-            local_nonce: Nonce(0),
-            peer_nonce: Nonce(0),
-            local_secret_ra: 0,
-            peer_secret_rb: 0,
-        };
-
-        match pairing_data.pairing_method {
-            PairingMethod::OutOfBand => {
-                ops.try_send_connection_event(ConnectionEvent::OobRequest)?;
-                Ok(Step::WaitingOobData(phase_data))
-            }
-            PairingMethod::PassKeyEntry { central, .. } => {
-                if central == PassKeyEntryAction::Display {
-                    phase_data.local_secret_ra = crate::security_manager::crypto::random_passkey() as u128;
-                    phase_data.peer_secret_rb = phase_data.local_secret_ra;
-                    ops.try_send_connection_event(ConnectionEvent::PassKeyDisplay(PassKey(
-                        phase_data.local_secret_ra as u32,
-                    )))?;
-                    Self::send_pass_key_confirm(0, &mut phase_data, ops)?;
-                    Ok(Step::WaitingPassKeyEntryConfirm { phase_data, round: 0 })
-                } else {
-                    ops.try_send_connection_event(ConnectionEvent::PassKeyInput)?;
-                    Ok(Step::WaitingPassKeyInput {
-                        phase_data,
-                        confirm_bytes: None,
-                    })
-                }
-            }
-            _ => Ok(Step::WaitingNumericComparisonConfirm(phase_data)),
-        }
-    }
-
-    #[inline]
-    fn handle_confirm_and_send_nonce<P: PacketPool, OPS: PairingOps<P>>(
-        payload: &[u8],
-        mut phase_data: LescPhaseData,
-        ops: &mut OPS,
-    ) -> Result<Step, Error> {
-        Self::handle_numeric_compare_confirm(payload, &mut phase_data)?;
-        Self::send_nonce(ops, &phase_data.local_nonce)?;
-        Ok(Step::WaitingNumericComparisonRandom(phase_data))
-    }
-
-    #[inline]
-    fn store_pass_key_confirm_bytes(payload: &[u8], phase_data: LescPhaseData) -> Result<Step, Error> {
-        let confirm_bytes: [u8; size_of::<u128>()] = payload.try_into().map_err(|_| Error::InvalidValue)?;
-        Ok(Step::WaitingPassKeyInput {
-            phase_data,
-            confirm_bytes: Some(confirm_bytes),
-        })
-    }
-
-    #[inline]
-    fn handle_pass_key_entry_confirm<P: PacketPool, OPS: PairingOps<P>>(
-        payload: &[u8],
-        mut phase_data: LescPhaseData,
-        round: i32,
-        ops: &mut OPS,
-    ) -> Result<Step, Error> {
-        Self::store_pass_key_confirm(payload, &mut phase_data)?;
-        Self::send_nonce(ops, &phase_data.local_nonce)?;
-        Ok(Step::WaitingPassKeyEntryRandom { phase_data, round })
-    }
-
-    #[inline]
-    fn handle_pass_key_entry_random<P: PacketPool, OPS: PairingOps<P>>(
-        payload: &[u8],
-        mut phase_data: LescPhaseData,
-        round: i32,
-        pairing_data: &PairingData,
-        ops: &mut OPS,
-    ) -> Result<Step, Error> {
-        Self::handle_pass_key_random(round, payload, ops, &mut phase_data)?;
-        if round == 19 {
-            Self::send_dhkey_ea_and_transition(ops, pairing_data, &phase_data)
-        } else {
-            Self::send_pass_key_confirm(round + 1, &mut phase_data, ops)?;
-            Ok(Step::WaitingPassKeyEntryConfirm {
-                phase_data,
-                round: round + 1,
-            })
-        }
-    }
-
-    #[inline]
-    fn handle_dhkey_eb_command<P: PacketPool, OPS: PairingOps<P>>(
-        payload: &[u8],
-        check_data: &DhKeyCheckData,
-        pairing_data: &mut PairingData,
-        ops: &mut OPS,
-    ) -> Result<Step, Error> {
-        Self::handle_dhkey_eb(payload, ops, pairing_data, check_data)?;
-        Ok(Step::WaitingLinkEncrypted)
-    }
-
-    fn handle_bonded_encryption_failed<P: PacketPool, OPS: PairingOps<P>>(
-        user_initiated: bool,
-        pairing_data: &PairingData,
-        ops: &mut OPS,
-    ) -> Result<Step, Error> {
-        if let Err(e) = ops.try_send_connection_event(ConnectionEvent::BondLost) {
-            error!("[smp] Failed to send BondLost event: {:?}", e);
-        }
-        if user_initiated {
-            warn!("Link encryption with bonded key failed, initiating fresh pairing");
-            Self::send_pairing_request(pairing_data, ops)?;
-            Ok(Step::WaitingPairingResponse)
-        } else {
-            error!("Link encryption with bonded key failed!");
-            Ok(Step::BondLost)
-        }
-    }
-
-    #[inline]
-    fn handle_pass_key_input<P: PacketPool, OPS: PairingOps<P>>(
-        input: u32,
-        mut phase_data: LescPhaseData,
-        confirm_bytes: Option<[u8; size_of::<u128>()]>,
-        ops: &mut OPS,
-    ) -> Result<Step, Error> {
-        phase_data.local_secret_ra = input as u128;
-        phase_data.peer_secret_rb = phase_data.local_secret_ra;
-        Self::send_pass_key_confirm(0, &mut phase_data, ops)?;
-        match confirm_bytes {
-            Some(payload) => {
-                Self::store_pass_key_confirm(&payload, &mut phase_data)?;
-                Self::send_nonce(ops, &phase_data.local_nonce)?;
-                Ok(Step::WaitingPassKeyEntryRandom { phase_data, round: 0 })
-            }
-            None => Ok(Step::WaitingPassKeyEntryConfirm { phase_data, round: 0 }),
-        }
-    }
-
-    fn handle_oob_data_received<P: PacketPool, OPS: PairingOps<P>>(
-        local: super::OobData,
-        peer: super::OobData,
-        mut phase_data: LescPhaseData,
-        pairing_data: &PairingData,
-        ops: &mut OPS,
-    ) -> Result<Step, Error> {
-        // Verify peer's confirm value if peer OOB data was received.
-        // Per spec 2.3.5.6.3: if a device has not received the peer's OOB data,
-        // the peer's random is set to zero and the confirm check is skipped.
-        let peer_has_oob = peer.random != [0; 16] || peer.confirm != [0; 16];
-        if peer_has_oob {
-            let peer_r = Nonce(u128::from_le_bytes(peer.random));
-            let expected_c = peer_r.f4(&phase_data.peer_public_key_x, &phase_data.peer_public_key_x, 0);
-            if expected_c.0.to_le_bytes() != peer.confirm {
-                return Err(Error::Security(Reason::ConfirmValueFailed));
-            }
-        }
-
-        // ra = central's own OOB random, rb = peripheral's OOB random.
-        // Per spec 2.3.5.6.4: if the peer (peripheral) did not receive our OOB data
-        // (peer's OOB flag = NotPresent), ra must be 0 so both sides agree.
-        phase_data.local_secret_ra = if matches!(pairing_data.peer_features.use_oob, UseOutOfBand::Present) {
-            u128::from_le_bytes(local.random)
-        } else {
-            0
-        };
-        phase_data.peer_secret_rb = u128::from_le_bytes(peer.random);
-
-        // Generate and send Na
-        phase_data.local_nonce = Nonce::new();
-        Self::send_nonce(ops, &phase_data.local_nonce)?;
-        Ok(Step::WaitingOobRandom(phase_data))
-    }
-
-    fn handle_oob_random<P: PacketPool, OPS: PairingOps<P>>(
-        payload: &[u8],
-        mut phase_data: LescPhaseData,
-        pairing_data: &mut PairingData,
-        ops: &mut OPS,
-    ) -> Result<Step, Error> {
-        phase_data.peer_nonce = Nonce(u128::from_le_bytes(
-            payload.try_into().map_err(|_| Error::InvalidValue)?,
-        ));
-        Self::send_dhkey_ea_and_transition(ops, pairing_data, &phase_data)
-    }
-
-    // --- Protocol helpers ---
-
-    fn handle_pairing_response<P: PacketPool, OPS: PairingOps<P>>(
-        payload: &[u8],
-        ops: &mut OPS,
-        pairing_data: &mut PairingData,
     ) -> Result<(), Error> {
         let peer_features = PairingFeatures::decode(payload).map_err(|_| Error::Security(Reason::InvalidParameters))?;
 
@@ -638,93 +443,191 @@ impl Pairing {
         pairing_data.pairing_method = choose_pairing_method(pairing_data.local_features, pairing_data.peer_features);
         debug!("[smp] Pairing method {:?}", pairing_data.pairing_method);
 
-        Ok(())
+        send_public_key(ops)
     }
 
-    fn send_public_key<P: PacketPool, OPS: PairingOps<P>>(ops: &mut OPS, public_key: &PublicKey) -> Result<(), Error> {
-        let packet = make_public_key_packet::<P>(public_key).map_err(|_| Error::Security(Reason::InvalidParameters))?;
-
-        match ops.try_send_packet(packet) {
-            Ok(_) => (),
-            Err(error) => {
-                error!("[smp] Failed to send public key {:?}", error);
-                return Err(error);
-            }
-        }
-
-        Ok(())
-    }
-
-    fn handle_numeric_compare_confirm(payload: &[u8], phase_data: &mut LescPhaseData) -> Result<(), Error> {
-        phase_data.confirm = Confirm(u128::from_le_bytes(
-            payload.try_into().map_err(|_| Error::InvalidValue)?,
-        ));
-        phase_data.local_nonce = Nonce::new();
-        Ok(())
-    }
-
-    fn send_nonce<P: PacketPool, OPS: PairingOps<P>>(ops: &mut OPS, nonce: &Nonce) -> Result<(), Error> {
-        let packet = make_pairing_random::<P>(nonce).map_err(|_| Error::Security(Reason::InvalidParameters))?;
-
-        match ops.try_send_packet(packet) {
-            Ok(_) => (),
-            Err(error) => {
-                error!("[smp] Failed to send pairing random {:?}", error);
-                return Err(error);
-            }
-        }
-
-        Ok(())
-    }
-
-    #[inline]
-    fn handle_numeric_compare_random<P: PacketPool, OPS: PairingOps<P>>(
+    #[inline(never)]
+    fn handle_public_key_and_choose_method<P: PacketPool, OPS: PairingOps<P>>(
+        &mut self,
         payload: &[u8],
-        mut phase_data: LescPhaseData,
-        pairing_data: &PairingData,
+        pairing_data: &mut PairingData,
         ops: &mut OPS,
-    ) -> Result<Step, Error> {
+    ) -> Result<(), Error> {
+        let peer_public_key = PublicKey::from_bytes(payload);
+        let dh_key = ops
+            .secret_key()
+            .dh_key(peer_public_key, ops.public_key())
+            .ok_or(Error::Security(Reason::DHKeyCheckFailed))?;
+
+        *self = Self::Auth(LescAuth {
+            step: AuthStep::NumericComparisonConfirm,
+            buffer: AuthBuffer::None,
+            peer_public_key_x: *peer_public_key.x(),
+            dh_key,
+            local_nonce: Nonce(0),
+            peer_nonce: Nonce(0),
+            local_secret_ra: 0,
+            peer_secret_rb: 0,
+        });
+
+        if let Self::Auth(auth) = self {
+            match pairing_data.pairing_method {
+                PairingMethod::OutOfBand => {
+                    ops.try_send_connection_event(ConnectionEvent::OobRequest)?;
+                    auth.step = AuthStep::OobData;
+                }
+                PairingMethod::PassKeyEntry { central, .. } => {
+                    if central == PassKeyEntryAction::Display {
+                        auth.local_secret_ra = crate::security_manager::crypto::random_passkey() as u128;
+                        auth.peer_secret_rb = auth.local_secret_ra;
+                        ops.try_send_connection_event(ConnectionEvent::PassKeyDisplay(PassKey(
+                            auth.local_secret_ra as u32,
+                        )))?;
+                        Self::send_pass_key_confirm(0, auth, ops)?;
+                        auth.step = AuthStep::PassKeyEntryConfirm { round: 0 };
+                    } else {
+                        ops.try_send_connection_event(ConnectionEvent::PassKeyInput)?;
+                        auth.step = AuthStep::PassKeyInput;
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn handle_pass_key_entry_random<P: PacketPool, OPS: PairingOps<P>>(
+        auth: &mut LescAuth,
+        payload: &[u8],
+        round: u8,
+        ops: &mut OPS,
+    ) -> Result<AuthOutcome, Error> {
         let peer_nonce = Nonce(u128::from_le_bytes(
             payload.try_into().map_err(|_| Error::InvalidValue)?,
         ));
-        let expected_cb = peer_nonce.f4(&phase_data.peer_public_key_x, &phase_data.local_public_key_x, 0);
-        if phase_data.confirm != expected_cb {
+        let rai = 0x80u8 | (((auth.local_secret_ra & (1 << round as u128)) >> (round as u128)) as u8);
+        let cbi = peer_nonce.f4(&auth.peer_public_key_x, ops.public_key().x(), rai);
+        let stored_confirm = match auth.buffer {
+            AuthBuffer::Confirm(bytes) => Confirm(u128::from_le_bytes(bytes)),
+            _ => return Err(Error::InvalidState),
+        };
+        if cbi != stored_confirm {
+            return Err(Error::Security(Reason::ConfirmValueFailed));
+        }
+        auth.peer_nonce = peer_nonce;
+        if round == 19 {
+            Ok(AuthOutcome::SendDhKeyEa)
+        } else {
+            Self::send_pass_key_confirm(round + 1, auth, ops)?;
+            auth.step = AuthStep::PassKeyEntryConfirm { round: round + 1 };
+            Ok(AuthOutcome::Stay)
+        }
+    }
+
+    #[inline(never)]
+    fn handle_bonded_encryption_failed<P: PacketPool, OPS: PairingOps<P>>(
+        &mut self,
+        user_initiated: bool,
+        pairing_data: &PairingData,
+        ops: &mut OPS,
+    ) -> Result<(), Error> {
+        if let Err(e) = ops.try_send_connection_event(ConnectionEvent::BondLost) {
+            error!("[smp] Failed to send BondLost event: {:?}", e);
+        }
+        if user_initiated {
+            warn!("Link encryption with bonded key failed, initiating fresh pairing");
+            Self::send_pairing_request(pairing_data, ops)?;
+            *self = Self::WaitingPairingResponse;
+        } else {
+            error!("Link encryption with bonded key failed!");
+            *self = Self::BondLost;
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn handle_oob_data_received<P: PacketPool, OPS: PairingOps<P>>(
+        auth: &mut LescAuth,
+        local: &super::OobData,
+        peer: &super::OobData,
+        pairing_data: &PairingData,
+        ops: &mut OPS,
+    ) -> Result<(), Error> {
+        verify_peer_oob_confirm(peer, &auth.peer_public_key_x)?;
+
+        // ra = central's own OOB random, rb = peripheral's OOB random.
+        // Per spec 2.3.5.6.4: if the peer (peripheral) did not receive our OOB data
+        // (peer's OOB flag = NotPresent), ra must be 0 so both sides agree.
+        auth.local_secret_ra = if matches!(pairing_data.peer_features.use_oob, UseOutOfBand::Present) {
+            u128::from_le_bytes(local.random)
+        } else {
+            0
+        };
+        auth.peer_secret_rb = u128::from_le_bytes(peer.random);
+
+        // Generate and send Na
+        auth.local_nonce = Nonce::new();
+        send_nonce(ops, &auth.local_nonce)?;
+        auth.step = AuthStep::OobRandom;
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn handle_numeric_compare_random<P: PacketPool, OPS: PairingOps<P>>(
+        auth: &mut LescAuth,
+        payload: &[u8],
+        pairing_data: &PairingData,
+        ops: &mut OPS,
+    ) -> Result<AuthOutcome, Error> {
+        let peer_nonce = Nonce(u128::from_le_bytes(
+            payload.try_into().map_err(|_| Error::InvalidValue)?,
+        ));
+        let expected_cb = peer_nonce.f4(&auth.peer_public_key_x, ops.public_key().x(), 0);
+        let stored_confirm = match auth.buffer {
+            AuthBuffer::Confirm(bytes) => Confirm(u128::from_le_bytes(bytes)),
+            _ => return Err(Error::InvalidState),
+        };
+        if stored_confirm != expected_cb {
             return Err(Error::Security(Reason::NumericComparisonFailed));
         }
-        phase_data.peer_nonce = peer_nonce;
-        let va = phase_data.local_nonce.g2(
-            &phase_data.local_public_key_x,
-            &phase_data.peer_public_key_x,
-            &phase_data.peer_nonce,
-        );
+        auth.peer_nonce = peer_nonce;
+        let va = auth
+            .local_nonce
+            .g2(ops.public_key().x(), &auth.peer_public_key_x, &auth.peer_nonce);
 
         if pairing_data.pairing_method == PairingMethod::JustWorks {
             debug!("[smp] Just works pairing with compare {}", va.0);
-            Self::send_dhkey_ea_and_transition(ops, pairing_data, &phase_data)
+            Ok(AuthOutcome::SendDhKeyEa)
         } else {
             debug!("[smp] Numeric comparison pairing with compare {}", va.0);
             ops.try_send_connection_event(ConnectionEvent::PassKeyConfirm(PassKey(va.0)))?;
-            Ok(Step::WaitingNumericComparisonResult(phase_data))
+            auth.step = AuthStep::NumericComparisonResult;
+            Ok(AuthOutcome::Stay)
         }
     }
 
     /// Compute f5/f6, send DHKey check Ea, and transition to WaitingDHKeyEb.
+    #[inline(never)]
     fn send_dhkey_ea_and_transition<P: PacketPool, OPS: PairingOps<P>>(
+        &mut self,
         ops: &mut OPS,
         pairing_data: &PairingData,
-        phase_data: &LescPhaseData,
-    ) -> Result<Step, Error> {
-        let (mac_key, ltk) = phase_data.dh_key.f5(
-            phase_data.local_nonce,
-            phase_data.peer_nonce,
+    ) -> Result<(), Error> {
+        let Self::Auth(auth) = self else {
+            return Err(Error::InvalidState);
+        };
+        let (mac_key, ltk) = auth.dh_key.f5(
+            auth.local_nonce,
+            auth.peer_nonce,
             pairing_data.local_address,
             pairing_data.peer_address,
         );
 
         let ea = mac_key.f6(
-            phase_data.local_nonce,
-            phase_data.peer_nonce,
-            phase_data.peer_secret_rb,
+            auth.local_nonce,
+            auth.peer_nonce,
+            auth.peer_secret_rb,
             pairing_data.local_features.as_io_cap(),
             pairing_data.local_address,
             pairing_data.peer_address,
@@ -733,15 +636,18 @@ impl Pairing {
         let check = make_dhkey_check_packet(&ea)?;
         ops.try_send_packet(check)?;
 
-        Ok(Step::WaitingDHKeyEb(DhKeyCheckData {
+        let check_data = DhKeyCheckData {
             mac_key,
             ltk,
-            local_nonce: phase_data.local_nonce,
-            peer_nonce: phase_data.peer_nonce,
-            local_secret_ra: phase_data.local_secret_ra,
-        }))
+            local_nonce: auth.local_nonce,
+            peer_nonce: auth.peer_nonce,
+            local_secret_ra: auth.local_secret_ra,
+        };
+        *self = Self::WaitingDHKeyEb(check_data);
+        Ok(())
     }
 
+    #[inline(never)]
     fn handle_dhkey_eb<P: PacketPool, OPS: PairingOps<P>>(
         payload: &[u8],
         ops: &mut OPS,
@@ -780,93 +686,25 @@ impl Pairing {
     }
 
     /// Send a passkey entry confirm for the given round.
+    #[inline(never)]
     fn send_pass_key_confirm<P: PacketPool, OPS: PairingOps<P>>(
-        round: i32,
-        phase_data: &mut LescPhaseData,
+        round: u8,
+        auth: &mut LescAuth,
         ops: &mut OPS,
     ) -> Result<(), Error> {
-        phase_data.local_nonce = Nonce::new();
-        let rai = 0x80u8 | (((phase_data.local_secret_ra & (1 << round as u128)) >> (round as u128)) as u8);
-        let cai = phase_data
-            .local_nonce
-            .f4(&phase_data.local_public_key_x, &phase_data.peer_public_key_x, rai);
+        auth.local_nonce = Nonce::new();
+        let rai = 0x80u8 | (((auth.local_secret_ra & (1 << round as u128)) >> (round as u128)) as u8);
+        let cai = auth.local_nonce.f4(ops.public_key().x(), &auth.peer_public_key_x, rai);
         let confirm = make_confirm_packet(&cai)?;
         ops.try_send_packet(confirm)?;
         Ok(())
-    }
-
-    fn store_pass_key_confirm(payload: &[u8], phase_data: &mut LescPhaseData) -> Result<(), Error> {
-        phase_data.confirm = Confirm(u128::from_le_bytes(
-            payload.try_into().map_err(|_| Error::InvalidValue)?,
-        ));
-        Ok(())
-    }
-
-    fn handle_pass_key_random<P: PacketPool, OPS: PairingOps<P>>(
-        round: i32,
-        payload: &[u8],
-        ops: &mut OPS,
-        phase_data: &mut LescPhaseData,
-    ) -> Result<(), Error> {
-        let peer_nonce = Nonce(u128::from_le_bytes(
-            payload.try_into().map_err(|_| Error::InvalidValue)?,
-        ));
-        let rai = 0x80u8 | (((phase_data.local_secret_ra & (1 << round as u128)) >> (round as u128)) as u8);
-        let cbi = peer_nonce.f4(&phase_data.peer_public_key_x, &phase_data.local_public_key_x, rai);
-        if cbi != phase_data.confirm {
-            return Err(Error::Security(Reason::ConfirmValueFailed));
-        }
-        phase_data.peer_nonce = peer_nonce;
-        Ok(())
-    }
-
-    fn handle_identity_information(payload: &[u8], pairing_data: &mut PairingData) -> Result<Step, Error> {
-        let irk = crate::IdentityResolvingKey::new(u128::from_le_bytes(
-            payload.try_into().map_err(|_| Error::InvalidValue)?,
-        ));
-        if let Some(ref mut bond) = &mut pairing_data.bond_information {
-            bond.identity.irk = irk;
-        }
-        trace!("Identity information: IRK: {:?}", irk);
-        Ok(Step::WaitingIdentitityAddressInformation)
-    }
-
-    fn handle_identity_address_information<P: PacketPool, OPS: PairingOps<P>>(
-        payload: &[u8],
-        pairing_data: &mut PairingData,
-        ops: &mut OPS,
-    ) -> Result<Step, Error> {
-        let addr_type = payload[0];
-        let kind = if addr_type == 0 {
-            bt_hci::param::AddrKind::PUBLIC
-        } else if addr_type == 1 {
-            bt_hci::param::AddrKind::RANDOM
-        } else {
-            error!("[smp] Invalid address type: {:?}", addr_type);
-            return Err(Error::InvalidValue);
-        };
-        let addr = bt_hci::param::BdAddr::new(payload[1..7].try_into().map_err(|_| Error::InvalidValue)?);
-        pairing_data.peer_address = crate::Address { kind, addr };
-
-        if let Some(ref mut bond) = &mut pairing_data.bond_information {
-            bond.identity.addr = crate::Address { kind, addr };
-        }
-
-        trace!(
-            "Identity address information: addr_type: {:?}, addr: {:?}",
-            addr_type,
-            addr
-        );
-
-        // Now send initiator's keys (initiator distributes second per BLE spec)
-        Self::send_initiator_keys(pairing_data, ops)
     }
 
     /// Send initiator's identity keys if negotiated.
     fn send_initiator_keys<P: PacketPool, OPS: PairingOps<P>>(
         pairing_data: &PairingData,
         ops: &mut OPS,
-    ) -> Result<Step, Error> {
+    ) -> Result<TransitionOutcome, Error> {
         // Use peer_features (from PairingResponse) to determine which keys the responder
         // agreed for the initiator to distribute.
         if pairing_data.peer_features.initiator_key_distribution.identity_key() {
@@ -874,21 +712,8 @@ impl Pairing {
             // to us. Use the real IRK if we have one, otherwise send a zero IRK (which tells
             // the peer we don't use RPAs but still provides our identity address).
             let irk = ops.local_irk();
-            Self::send_irk_distribution(ops, &irk)?;
+            send_irk_distribution(ops, &irk)?;
         }
-        Ok(Step::Success)
-    }
-
-    /// Send local IRK and identity address to the peer.
-    fn send_irk_distribution<P: PacketPool, OPS: PairingOps<P>>(ops: &mut OPS, irk: &[u8; 16]) -> Result<(), Error> {
-        use crate::security_manager::pairing::util::{
-            make_identity_address_information_packet, make_identity_information_packet,
-        };
-        let packet = make_identity_information_packet(irk)?;
-        ops.try_send_packet(packet)?;
-        // Send the identity address (public or static random), not the RPA used for pairing.
-        let identity_address = ops.local_identity_address()?;
-        let packet = make_identity_address_information_packet(&identity_address)?;
-        ops.try_send_packet(packet)
+        Ok(TransitionOutcome::Success)
     }
 }

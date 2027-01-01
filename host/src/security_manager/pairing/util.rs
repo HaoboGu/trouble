@@ -1,8 +1,163 @@
+use bt_hci::param::{AddrKind, BdAddr};
+
+use crate::connection::ConnectionEvent;
 use crate::prelude::SecurityLevel;
-use crate::security_manager::crypto::{Check, Confirm, DHKey, MacKey, Nonce, PublicKey};
+use crate::security_manager::crypto::{Check, Confirm, DHKey, MacKey, Nonce, PublicKey, PublicKeyX};
+use crate::security_manager::pairing::{OobData, PairingData, PairingOps};
 use crate::security_manager::types::{Command, PairingFeatures, UseOutOfBand};
-use crate::security_manager::TxPacket;
-use crate::{Address, Error, IoCapabilities, LongTermKey, PacketPool};
+use crate::security_manager::{Reason, TxPacket};
+use crate::{Address, Error, IdentityResolvingKey, IoCapabilities, LongTermKey, PacketPool};
+
+/// Result of an in-place FSM transition handled by the outer `handle_input` choke point.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TransitionOutcome {
+    Continue,
+    Success,
+}
+
+#[inline(never)]
+pub(super) fn notify_pairing_failed<P: PacketPool, OPS: PairingOps<P>>(err: &Error, ops: &mut OPS) {
+    if let Err(e) = ops.try_send_connection_event(ConnectionEvent::PairingFailed(err.clone())) {
+        error!("[smp] Failed to send PairingFailed event: {:?}", e);
+    }
+}
+
+#[inline(never)]
+pub(super) fn notify_pairing_complete<P: PacketPool, OPS: PairingOps<P>>(pairing_data: &PairingData, ops: &mut OPS) {
+    if let Some(bond) = pairing_data.bond_information.as_ref() {
+        let pairing_bond = if pairing_data.want_bonding() {
+            if let Err(e) = ops.try_update_bond_information(bond) {
+                error!("[smp] Failed to update bond information: {:?}", e);
+            }
+            Some(bond.clone())
+        } else {
+            None
+        };
+        if let Err(e) = ops.try_send_connection_event(ConnectionEvent::PairingComplete {
+            security_level: bond.security_level,
+            bond: pairing_bond,
+        }) {
+            error!("[smp] Failed to send PairingComplete event: {:?}", e);
+        }
+    } else {
+        error!("[smp] No bond information stored");
+    }
+}
+
+pub(super) fn send_public_key<P: PacketPool, OPS: PairingOps<P>>(ops: &mut OPS) -> Result<(), Error> {
+    let packet =
+        make_public_key_packet::<P>(ops.public_key()).map_err(|_| Error::Security(Reason::InvalidParameters))?;
+    if let Err(error) = ops.try_send_packet(packet) {
+        error!("[smp] Failed to send public key {:?}", error);
+        return Err(error);
+    }
+    Ok(())
+}
+
+pub(super) fn send_nonce<P: PacketPool, OPS: PairingOps<P>>(ops: &mut OPS, nonce: &Nonce) -> Result<(), Error> {
+    let packet = make_pairing_random::<P>(nonce).map_err(|_| Error::Security(Reason::InvalidParameters))?;
+    if let Err(error) = ops.try_send_packet(packet) {
+        error!("[smp] Failed to send pairing random {:?}", error);
+        return Err(error);
+    }
+    Ok(())
+}
+
+/// Verify peer's LESC OOB confirm value if peer OOB data was provided (Core Spec 2.3.5.6.3).
+pub(super) fn verify_peer_oob_confirm(peer: &OobData, peer_public_key_x: &PublicKeyX) -> Result<(), Error> {
+    let peer_has_oob = peer.random != [0; 16] || peer.confirm != [0; 16];
+    if peer_has_oob {
+        let peer_r = Nonce(u128::from_le_bytes(peer.random));
+        let expected_c = peer_r.f4(peer_public_key_x, peer_public_key_x, 0);
+        if expected_c.0.to_le_bytes() != peer.confirm {
+            return Err(Error::Security(Reason::ConfirmValueFailed));
+        }
+    }
+    Ok(())
+}
+
+/// Send local IRK and identity address to the peer.
+#[inline(never)]
+pub(super) fn send_irk_distribution<P: PacketPool, OPS: PairingOps<P>>(
+    ops: &mut OPS,
+    irk: &[u8; 16],
+) -> Result<(), Error> {
+    let packet = make_identity_information_packet(irk)?;
+    ops.try_send_packet(packet)?;
+    // Send the identity address (public or static random), not the RPA used for pairing.
+    let identity_address = ops.local_identity_address()?;
+    let packet = make_identity_address_information_packet(&identity_address)?;
+    ops.try_send_packet(packet)
+}
+
+pub(super) fn store_identity_information(payload: &[u8], pairing_data: &mut PairingData) -> Result<(), Error> {
+    let irk = IdentityResolvingKey::new(u128::from_le_bytes(
+        payload.try_into().map_err(|_| Error::InvalidValue)?,
+    ));
+    if let Some(ref mut bond) = &mut pairing_data.bond_information {
+        bond.identity.irk = irk;
+    }
+    trace!("[smp] Identity information: IRK: {:?}", irk);
+    Ok(())
+}
+
+#[inline(never)]
+pub(super) fn store_identity_address_information(payload: &[u8], pairing_data: &mut PairingData) -> Result<(), Error> {
+    let addr_type = payload[0];
+    let kind = if addr_type == 0 {
+        AddrKind::PUBLIC
+    } else if addr_type == 1 {
+        AddrKind::RANDOM
+    } else {
+        error!("[smp] Invalid address type: {:?}", addr_type);
+        return Err(Error::InvalidValue);
+    };
+    let addr = BdAddr::new(payload[1..7].try_into().map_err(|_| Error::InvalidValue)?);
+    let identity_addr = Address::new(kind, addr);
+    pairing_data.peer_address = identity_addr;
+    if let Some(ref mut bond) = &mut pairing_data.bond_information {
+        bond.identity.addr = identity_addr;
+    }
+    trace!(
+        "[smp] Identity address information: addr_type: {:?}, addr: {:?}",
+        addr_type,
+        addr
+    );
+    Ok(())
+}
+
+/// Address type flag for legacy `c1` (`0` = public, `1` = random).
+#[cfg(feature = "legacy-pairing")]
+pub(super) fn addr_type_flag(addr: &Address) -> u8 {
+    if addr.kind == AddrKind::PUBLIC {
+        0
+    } else {
+        1
+    }
+}
+
+/// Address bytes in MSO order for legacy `c1`.
+#[cfg(feature = "legacy-pairing")]
+pub(super) fn addr_bytes_mso(addr: &Address) -> [u8; 6] {
+    let mut bytes = addr.addr.into_inner();
+    bytes.reverse();
+    bytes
+}
+
+/// Mask a legacy STK/LTK to the negotiated encryption key size (Core Spec Vol 3, Part H, 2.4.4).
+#[cfg(feature = "legacy-pairing")]
+pub(super) fn mask_legacy_key(key: u128, pairing_data: &PairingData) -> (LongTermKey, u8) {
+    let negotiated_key_size = core::cmp::min(
+        pairing_data.peer_features.maximum_encryption_key_size,
+        pairing_data.local_features.maximum_encryption_key_size,
+    );
+    let masked = if negotiated_key_size >= 16 {
+        key
+    } else {
+        key & ((1u128 << (negotiated_key_size as u32 * 8)) - 1)
+    };
+    (LongTermKey(masked), negotiated_key_size)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
@@ -119,18 +274,12 @@ pub fn make_pairing_random<P: PacketPool>(nonce: &Nonce) -> Result<TxPacket<P>, 
 }
 
 pub fn make_public_key_packet<P: PacketPool>(public_key: &PublicKey) -> Result<TxPacket<P>, Error> {
-    let mut x = [0u8; 32];
-    let mut y = [0u8; 32];
-    x.copy_from_slice(public_key.x.as_be_bytes());
-    y.copy_from_slice(public_key.y.as_be_bytes());
-    x.reverse();
-    y.reverse();
     let mut packet = prepare_packet(Command::PairingPublicKey)?;
-
     let response = packet.payload_mut();
-
-    response[..x.len()].copy_from_slice(&x);
-    response[x.len()..y.len() + x.len()].copy_from_slice(&y);
+    response[..32].copy_from_slice(public_key.x.as_be_bytes());
+    response[..32].reverse();
+    response[32..64].copy_from_slice(public_key.y.as_be_bytes());
+    response[32..64].reverse();
     Ok(packet)
 }
 
