@@ -214,6 +214,7 @@ pub(crate) enum AttributeData<'d> {
         variable_len: bool,
         capacity: u16,
     },
+    Unbacked,
 }
 
 impl From<Uuid> for AttributeData<'_> {
@@ -287,7 +288,7 @@ impl AttributeData<'_> {
             AttributeData::ReadOnlyData { value } => Some(value),
             AttributeData::Data { len, value, .. } => Some(&value[..*len as usize]),
             AttributeData::SmallData { len, value, .. } => Some(&value[..*len as usize]),
-            AttributeData::ClientSpecific { .. } => None,
+            AttributeData::ClientSpecific { .. } | AttributeData::Unbacked => None,
         }
     }
 
@@ -306,6 +307,7 @@ impl AttributeData<'_> {
             AttributeData::Data { value, .. } => value.len(),
             AttributeData::SmallData { capacity, .. } => usize::from(*capacity),
             AttributeData::ClientSpecific { capacity, .. } => usize::from(*capacity),
+            AttributeData::Unbacked => 0,
         }
     }
 
@@ -334,7 +336,7 @@ impl AttributeData<'_> {
                 let value = &value[..*len as usize];
                 append(value, &mut offset, &mut data)
             }
-            Self::ClientSpecific { .. } => return Err(AttErrorCode::UNLIKELY_ERROR),
+            Self::ClientSpecific { .. } | Self::Unbacked => return Err(AttErrorCode::UNLIKELY_ERROR),
         };
 
         if offset > 0 {
@@ -580,7 +582,9 @@ impl<'d, M: RawMutex, const MAX: usize> AttributeTable<'d, M, MAX> {
 
     pub(crate) fn set_raw(&self, attribute: u16, input: &[u8]) -> Result<(), Error> {
         self.with_attribute_mut(attribute, |att| {
-            if !att.data.is_variable_len() && att.data.capacity() != input.len() {
+            if matches!(att.data, AttributeData::Unbacked) {
+                Err(Error::NotSupported)
+            } else if !att.data.is_variable_len() && att.data.capacity() != input.len() {
                 Err(Error::UnexpectedDataLength {
                     expected: att.data.capacity(),
                     actual: input.len(),
@@ -917,6 +921,24 @@ impl<'d, M: RawMutex, const MAX: usize> ServiceBuilder<'_, 'd, M, MAX> {
                 capacity: T::MAX_SIZE as u16,
             },
         )
+    }
+
+    /// Add a characteristic with no backing value buffer in the attribute table.
+    ///
+    /// Useful for streaming notify/indicate-only characteristics sent with `store = false`,
+    /// or dynamic characteristics handled via `ReadEvent::accept_unprocessed` /
+    /// `WriteEvent::accept_unprocessed`.
+    ///
+    /// Operations that read or write table storage (`get`, `set`, or `notify`/`indicate`
+    /// with `store = true`) return [`Error::NotSupported`].
+    pub fn add_characteristic_unbacked<T: AsGatt + ?Sized, U: Into<Uuid>, P: Into<CharacteristicProps>>(
+        &mut self,
+        uuid: U,
+        props: P,
+    ) -> CharacteristicBuilder<'_, 'd, T, M, MAX> {
+        let props: CharacteristicProps = props.into();
+        let permissions = props.default_permissions();
+        self.add_characteristic_internal(uuid.into(), props, permissions, AttributeData::Unbacked)
     }
 
     /// Add an included service to this service
@@ -2247,5 +2269,65 @@ mod tests {
         assert_eq!(unwrap!(server.table().get(&ch)), [3, 4]);
         // One security request was queued; the second call sent nothing.
         assert_eq!(fill_outbound(&mgr), config::L2CAP_TX_QUEUE_SIZE - 1);
+    }
+
+    #[test]
+    fn unbacked_characteristic_notifies_without_store_and_rejects_storage_access() {
+        let fixture = Fixture::new();
+        let mgr = fixture.manager();
+        let mut table: AttributeTable<'_, NoopRawMutex, 8> = AttributeTable::new();
+        let (vec_ch, raw_ch) = {
+            let mut svc = table.add_service(Service {
+                uuid: Uuid::new_long([0x30; 16]),
+            });
+            let vec_ch = svc
+                .add_characteristic_unbacked::<heapless::Vec<u8, 64>, _, _>(
+                    Uuid::new_long([0x31; 16]),
+                    [CharacteristicProp::Notify],
+                )
+                .build();
+            let raw_ch = svc
+                .add_characteristic_unbacked::<[u8], _, _>(Uuid::new_long([0x32; 16]), [CharacteristicProp::Notify])
+                .build();
+            (vec_ch, raw_ch)
+        };
+        let server = AttributeServer::<_, UnboundedPool, 8, 1>::new(table);
+        let gatt = unwrap!(GattConnection::try_new(accept(&mgr), &server));
+        subscribe(&server, gatt.raw(), unwrap!(vec_ch.cccd_handle));
+        subscribe(&server, gatt.raw(), unwrap!(raw_ch.cccd_handle));
+
+        let payload = heapless::Vec::<u8, 64>::from_slice(&[1, 2, 3, 4]).unwrap();
+        assert_eq!(server.table().get(&vec_ch), Err(Error::NotSupported));
+        assert_eq!(server.table().set(&vec_ch, &payload), Err(Error::NotSupported));
+        assert_eq!(server.table().set(&raw_ch, &[][..]), Err(Error::NotSupported));
+        assert_eq!(gatt.get(&vec_ch), Err(Error::NotSupported));
+        assert!(vec_ch.with_raw_value(&server, |_| ()).is_none());
+
+        // `store = true` fails without queueing a PDU.
+        assert_eq!(vec_ch.try_notify(&gatt, &payload, true), Err(Error::NotSupported));
+        assert_eq!(raw_ch.try_notify(&gatt, &[5, 6][..], true), Err(Error::NotSupported));
+        assert_eq!(raw_ch.try_notify(&gatt, &[][..], true), Err(Error::NotSupported));
+
+        // Peer ATT Read and Write are denied by permissions.
+        let mut rsp = [0u8; 64];
+        let read_req = AttClient::Request(AttReq::Read { handle: vec_ch.handle });
+        let n = unwrap!(unwrap!(server.process(gatt.raw(), &read_req, &mut rsp)));
+        assert_eq!(rsp[0], crate::att::ATT_ERROR_RSP);
+        assert_eq!(rsp[4], 0x02); // Read Not Permitted
+        assert_eq!(n, 5);
+
+        let write_req = AttClient::Request(AttReq::Write {
+            handle: vec_ch.handle,
+            data: &[1, 2],
+        });
+        let n = unwrap!(unwrap!(server.process(gatt.raw(), &write_req, &mut rsp)));
+        assert_eq!(rsp[0], crate::att::ATT_ERROR_RSP);
+        assert_eq!(rsp[4], 0x03); // Write Not Permitted
+        assert_eq!(n, 5);
+
+        // `store = false` queues notifications for both typed and unsized `[u8]` handles.
+        assert_eq!(vec_ch.try_notify(&gatt, &payload, false), Ok(()));
+        assert_eq!(raw_ch.try_notify(&gatt, &[5, 6][..], false), Ok(()));
+        assert_eq!(fill_outbound(&mgr), config::L2CAP_TX_QUEUE_SIZE - 2);
     }
 }
