@@ -506,7 +506,10 @@ where
 
     /// Sync the controller's resolving list based on a pending update.
     #[cfg(feature = "security")]
-    pub(crate) async fn sync_resolving_list(&self, update: ResolvingListUpdate) -> Result<(), BleHostError<T::Error>>
+    pub(crate) fn sync_resolving_list(
+        &self,
+        update: ResolvingListUpdate,
+    ) -> impl core::future::Future<Output = Result<(), BleHostError<T::Error>>> + '_
     where
         T: ControllerCmdSync<LeClearResolvingList>
             + ControllerCmdSync<LeSetAddrResolutionEnable>
@@ -515,31 +518,22 @@ where
             + ControllerCmdSync<LeSetPrivacyMode>,
         T::Error: crate::fmt::Format,
     {
-        let _guard = self.state.command_request_gate.lock().await;
-        if !(self.state.connect_command_state.is_idle()
-            && self.state.advertise_command_state.is_idle()
-            && self.state.scan_command_state.is_idle())
-        {
-            // `poll_cancelled` took this update when all states were idle, but a procedure can
-            // become active before we get the gate (for example, a new `advertise()` that held
-            // the gate while it waited for the cancel of the previous advertising). Keep the
-            // update for a later sync: `push` merges it with a newer update into a full sync.
-            self.state.resolving_list_state.borrow_mut().push(update);
-            return Ok(());
-        }
-
-        self.sync_resolving_list_unchecked(update).await
+        self.sync_resolving_list_inner(update, true)
     }
 
-    /// Sync the controller's resolving list, without the check that no procedure is active.
+    /// Sync the controller's resolving list, optionally checking that no procedure is active.
     ///
-    /// The runner uses it for the start-up full sync. An early `advertise()` (or scan, or connect)
-    /// makes its command state active before it waits for the host to be initialized, so the check
-    /// in `sync_resolving_list` would skip that sync. The caller must make sure that no advertising,
-    /// scanning or connect command can reach the controller during the sync (Bluetooth Core
-    /// Vol 4, Part E, §7.8.38, §7.8.40, §7.8.44, §7.8.77).
+    /// The runner calls this with `check_idle = false` for the start-up full sync: an early
+    /// `advertise()` (or scan, or connect) makes its command state active before it waits for the
+    /// host to be initialized, so checking idle would skip that sync. When `check_idle = false`,
+    /// the caller must make sure that no advertising, scanning or connect command can reach the
+    /// controller during the sync (Bluetooth Core Vol 4, Part E, §7.8.38, §7.8.40, §7.8.44, §7.8.77).
     #[cfg(feature = "security")]
-    async fn sync_resolving_list_unchecked(&self, update: ResolvingListUpdate) -> Result<(), BleHostError<T::Error>>
+    async fn sync_resolving_list_inner(
+        &self,
+        update: ResolvingListUpdate,
+        check_idle: bool,
+    ) -> Result<(), BleHostError<T::Error>>
     where
         T: ControllerCmdSync<LeClearResolvingList>
             + ControllerCmdSync<LeSetAddrResolutionEnable>
@@ -548,62 +542,120 @@ where
             + ControllerCmdSync<LeSetPrivacyMode>,
         T::Error: crate::fmt::Format,
     {
-        let local_irk = self.state.connections.security_manager.get_local_irk();
-        let local_irk_bytes = local_irk.map(|k| k.to_le_bytes()).unwrap_or_default();
+        let _guard = if check_idle {
+            let guard = self.state.command_request_gate.lock().await;
+            if !(self.state.connect_command_state.is_idle()
+                && self.state.advertise_command_state.is_idle()
+                && self.state.scan_command_state.is_idle())
+            {
+                // `poll_cancelled` took this update when all states were idle, but a procedure can
+                // become active before we get the gate (for example, a new `advertise()` that held
+                // the gate while it waited for the cancel of the previous advertising). Keep the
+                // update for a later sync: `push` merges it with a newer update into a full sync.
+                self.state.resolving_list_state.borrow_mut().push(update);
+                return Ok(());
+            }
+            Some(guard)
+        } else {
+            None
+        };
 
         // Disable address resolution while modifying the list
         LeSetAddrResolutionEnable::new(false).exec(self.controller).await?;
 
-        let res = match update {
-            ResolvingListUpdate::FullSync => self.full_resolving_list_sync(local_irk).await,
-            ResolvingListUpdate::Add(identity) => {
-                if let Some(peer_irk) = identity.irk {
-                    let peer_addr_kind = identity.addr.kind;
-                    let peer_irk_bytes = peer_irk.to_le_bytes();
+        let mut res: Result<(), BleHostError<T::Error>> = Ok(());
+        // Unified add loop keeps a single `LeAddDeviceToResolvingList` + `LeSetPrivacyMode`
+        // suspension point in the state machine across FullSync and incremental Add.
+        let mut sync_idx: Option<usize> = None;
+        let mut pending_add: Option<(Address, [u8; 16], bool)> = None;
 
-                    debug!("[host] incremental resolving list add");
-
-                    // Remove first in case this is an update (device already in list)
-                    let _ = LeRemoveDeviceFromResolvingList::new(peer_addr_kind, identity.addr.addr)
-                        .exec(self.controller)
-                        .await;
-
-                    if let Err(e) = LeAddDeviceToResolvingList::new(
-                        peer_addr_kind,
-                        identity.addr.addr,
-                        peer_irk_bytes,
-                        local_irk_bytes,
-                    )
-                    .exec(self.controller)
-                    .await
-                    {
-                        warn!("[host] failed to add device to resolving list: {:?}", e);
-                    }
-
-                    if let Err(e) =
-                        LeSetPrivacyMode::new(peer_addr_kind, identity.addr.addr, bt_hci::param::PrivacyMode::Device)
-                            .exec(self.controller)
-                            .await
-                    {
-                        warn!("[host] failed to set privacy mode: {:?}", e);
+        match update {
+            ResolvingListUpdate::FullSync => {
+                debug!("[host] full resolving list sync");
+                match LeClearResolvingList::new().exec(self.controller).await {
+                    Err(e) => res = Err(e.into()),
+                    Ok(_) => {
+                        if self.state.connections.security_manager.get_local_irk().is_some() {
+                            // Add a default entry with just the local IRK so the controller can
+                            // generate RPAs even when no peers are bonded yet.
+                            pending_add = Some((Address::new(AddrKind::PUBLIC, BdAddr::default()), [0u8; 16], false));
+                        }
+                        sync_idx = Some(0);
                     }
                 }
-                Ok(())
+            }
+            ResolvingListUpdate::Add(identity) => {
+                if let Some(peer_irk) = identity.irk {
+                    debug!("[host] incremental resolving list add");
+                    // Remove first in case this is an update (device already in list)
+                    let _ = LeRemoveDeviceFromResolvingList::new(identity.addr.kind, identity.addr.addr)
+                        .exec(self.controller)
+                        .await;
+                    pending_add = Some((identity.addr, peer_irk.to_le_bytes(), true));
+                }
             }
             ResolvingListUpdate::Remove(identity) => {
-                let peer_addr_kind = identity.addr.kind;
-
                 debug!("[host] incremental resolving list remove");
-
-                if let Err(e) = LeRemoveDeviceFromResolvingList::new(peer_addr_kind, identity.addr.addr)
+                if let Err(e) = LeRemoveDeviceFromResolvingList::new(identity.addr.kind, identity.addr.addr)
                     .exec(self.controller)
                     .await
                 {
                     warn!("[host] failed to remove device from resolving list: {:?}", e);
                 }
-                Ok(())
             }
-        };
+        }
+
+        loop {
+            let entry = match pending_add.take() {
+                Some(e) => Some(e),
+                None => match sync_idx {
+                    Some(mut i) => {
+                        let mut found = None;
+                        while let Some(bond) = self.state.connections.security_manager.get_bond(i) {
+                            i += 1;
+                            if let Some(peer_irk) = bond.identity.irk {
+                                found = Some((bond.identity.addr, peer_irk.to_le_bytes(), true));
+                                break;
+                            }
+                        }
+                        sync_idx = if found.is_some() { Some(i) } else { None };
+                        found
+                    }
+                    None => None,
+                },
+            };
+            let Some((addr, peer_irk_bytes, set_privacy_mode)) = entry else {
+                break;
+            };
+            let local_irk_bytes = self
+                .state
+                .connections
+                .security_manager
+                .get_local_irk()
+                .map(|k| k.to_le_bytes())
+                .unwrap_or_default();
+            if let Err(e) = LeAddDeviceToResolvingList::new(addr.kind, addr.addr, peer_irk_bytes, local_irk_bytes)
+                .exec(self.controller)
+                .await
+            {
+                if set_privacy_mode {
+                    warn!("[host] failed to add device to resolving list: {:?}", e);
+                    break;
+                } else {
+                    warn!("[host] failed to add default resolving list entry: {:?}", e);
+                    continue;
+                }
+            }
+            if set_privacy_mode {
+                // Set device privacy mode so we can receive both RPAs and identity addresses
+                if let Err(e) = LeSetPrivacyMode::new(addr.kind, addr.addr, bt_hci::param::PrivacyMode::Device)
+                    .exec(self.controller)
+                    .await
+                {
+                    warn!("[host] failed to set privacy mode: {:?}", e);
+                }
+            }
+        }
 
         // Always re-enable address resolution
         if let Err(e) = LeSetAddrResolutionEnable::new(true).exec(self.controller).await {
@@ -612,74 +664,6 @@ where
         }
 
         res
-    }
-
-    /// Full clear-and-rebuild of the resolving list.
-    #[cfg(feature = "security")]
-    async fn full_resolving_list_sync(
-        &self,
-        local_irk: Option<crate::security_manager::IdentityResolvingKey>,
-    ) -> Result<(), BleHostError<T::Error>>
-    where
-        T: ControllerCmdSync<LeClearResolvingList>
-            + ControllerCmdSync<LeAddDeviceToResolvingList>
-            + ControllerCmdSync<LeSetPrivacyMode>,
-        T::Error: crate::fmt::Format,
-    {
-        debug!("[host] full resolving list sync");
-
-        // Clear resolving list
-        LeClearResolvingList::new().exec(self.controller).await?;
-
-        let local_irk_bytes = local_irk.map(|k| k.to_le_bytes()).unwrap_or_default();
-
-        // Add a default entry with just the local IRK so the controller can generate RPAs
-        // even when no peers are bonded yet. Only needed when we have our own IRK.
-        if local_irk.is_some() {
-            if let Err(e) =
-                LeAddDeviceToResolvingList::new(AddrKind::PUBLIC, BdAddr::default(), [0u8; 16], local_irk_bytes)
-                    .exec(self.controller)
-                    .await
-            {
-                warn!("[host] failed to add default resolving list entry: {:?}", e);
-            }
-        }
-
-        // Add entries for all bonded peers with IRKs
-        let mut i = 0;
-        while let Some(bond) = self.state.connections.security_manager.get_bond(i) {
-            i += 1;
-            if let Some(peer_irk) = bond.identity.irk {
-                let peer_addr_kind = bond.identity.addr.kind;
-                let peer_irk_bytes = peer_irk.to_le_bytes();
-                if let Err(e) = LeAddDeviceToResolvingList::new(
-                    peer_addr_kind,
-                    bond.identity.addr.addr,
-                    peer_irk_bytes,
-                    local_irk_bytes,
-                )
-                .exec(self.controller)
-                .await
-                {
-                    warn!("[host] failed to add device to resolving list: {:?}", e);
-                    break;
-                }
-                // Set device privacy mode so we can receive both RPAs and identity addresses
-                if let Err(e) = LeSetPrivacyMode::new(
-                    peer_addr_kind,
-                    bond.identity.addr.addr,
-                    bt_hci::param::PrivacyMode::Device,
-                )
-                .exec(self.controller)
-                .await
-                {
-                    warn!("[host] failed to set privacy mode: {:?}", e);
-                }
-            }
-        }
-
-        debug!("[host] resolving list synced");
-        Ok(())
     }
 
     /// Returns true if the host has been initialized by the Runner.
@@ -1996,7 +1980,7 @@ impl<'d, C: Controller, P: PacketPool> ControlRunner<'d, C, P> {
         #[cfg(feature = "security")]
         if host.is_privacy_enabled() {
             host.state.resolving_list_state.borrow_mut().clear();
-            host.sync_resolving_list_unchecked(ResolvingListUpdate::FullSync)
+            host.sync_resolving_list_inner(ResolvingListUpdate::FullSync, false)
                 .await?;
             info!("[host] privacy initialized");
         }
