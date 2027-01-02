@@ -92,6 +92,7 @@ impl ServerBuilder {
 
         let mut code_service_definition = TokenStream2::new();
         let mut code_service_init = TokenStream2::new();
+        let mut code_service_init_in_place = TokenStream2::new();
         let mut code_server_populate = TokenStream2::new();
         let mut code_attribute_summation = TokenStream2::new();
         let mut code_cccd_summation = TokenStream2::new();
@@ -115,6 +116,13 @@ impl ServerBuilder {
             code_service_init.extend(quote_spanned! {service_span=>
                 #(#cfg_attrs)*
                 let #service_name = #service_type::new(&mut table);
+            });
+
+            code_service_init_in_place.extend(quote_spanned! {service_span=>
+                #(#cfg_attrs)*
+                unsafe {
+                    core::ptr::addr_of_mut!((*ptr).#service_name).write(#service_type::new(table));
+                }
             });
 
             code_server_populate.extend(quote_spanned! {service_span=>
@@ -194,22 +202,48 @@ impl ServerBuilder {
                         #code_server_populate
                     }
                 }
+                /// Initialize a new Gatt Server directly inside `slot`, adding a Generic GAP Service
+                /// with the given name without moving the attribute table by value on the stack.
+                #visibility fn init_default<'a>(
+                    slot: &'a mut core::mem::MaybeUninit<Self>,
+                    name: &'values str,
+                ) -> Result<&'a mut Self, &'static str> {
+                    Self::init_with_config(slot, trouble_host::gap::GapConfig::default(name))
+                }
+
+                /// Initialize a new Gatt Server directly inside `slot` with the given GAP Service
+                /// configuration without moving the attribute table by value on the stack.
+                #visibility fn init_with_config<'a>(
+                    slot: &'a mut core::mem::MaybeUninit<Self>,
+                    gap: trouble_host::gap::GapConfig<'values>,
+                ) -> Result<&'a mut Self, &'static str> {
+                    let ptr = slot.as_mut_ptr();
+                    // SAFETY: `ptr` points to uninitialized storage for `Self`. `server` is
+                    // initialized first via `AttributeServer::init_in_place`, and each service
+                    // handle field is written directly into `(*ptr).<service>` only after
+                    // `gap.build` succeeds.
+                    let server_slot = unsafe {
+                        &mut *(core::ptr::addr_of_mut!((*ptr).server).cast::<core::mem::MaybeUninit<
+                            trouble_host::prelude::AttributeServer<'values, #mutex_type, #packet_type, _ATTRIBUTE_TABLE_SIZE, _CONNECTIONS_MAX>
+                        >>())
+                    };
+                    trouble_host::prelude::AttributeServer::init_in_place(server_slot, |table: &mut trouble_host::attribute::AttributeTable<'values, #mutex_type, _ATTRIBUTE_TABLE_SIZE>| {
+                        gap.build(table)?;
+                        #code_service_init_in_place
+                        Ok(())
+                    })?;
+                    Ok(unsafe { slot.assume_init_mut() })
+                }
+
                 /// Create a new Gatt Server instance.
                 ///
                 /// This function will add a Generic GAP Service with the given name.
                 /// The maximum length which the name can be is 22 bytes (limited by the size of the advertising packet).
                 /// If a name longer than this is passed, Err() is returned.
                 #visibility fn new_default(name: &'values str) -> Result<Self, &'static str> {
-                    let mut table: trouble_host::attribute::AttributeTable<'_, #mutex_type, _ATTRIBUTE_TABLE_SIZE> = trouble_host::attribute::AttributeTable::new();
-
-                    trouble_host::gap::GapConfig::default(name).build(&mut table)?;
-
-                    #code_service_init
-
-                    Ok(Self {
-                        server: trouble_host::prelude::AttributeServer::new(table),
-                        #code_server_populate
-                    })
+                    let mut slot = core::mem::MaybeUninit::<Self>::uninit();
+                    Self::init_default(&mut slot, name)?;
+                    Ok(unsafe { slot.assume_init() })
                 }
 
                 /// Create a new Gatt Server instance.
@@ -218,16 +252,9 @@ impl ServerBuilder {
                 /// The maximum length which the device name can be is 22 bytes (limited by the size of the advertising packet).
                 /// If a name longer than this is passed, Err() is returned.
                 #visibility fn new_with_config(gap: trouble_host::gap::GapConfig<'values>) -> Result<Self, &'static str> {
-                    let mut table: trouble_host::attribute::AttributeTable<'_, #mutex_type, _ATTRIBUTE_TABLE_SIZE> = trouble_host::attribute::AttributeTable::new();
-
-                    gap.build(&mut table)?;
-
-                    #code_service_init
-
-                    Ok(Self {
-                        server: trouble_host::prelude::AttributeServer::new(table),
-                        #code_server_populate
-                    })
+                    let mut slot = core::mem::MaybeUninit::<Self>::uninit();
+                    Self::init_with_config(&mut slot, gap)?;
+                    Ok(unsafe { slot.assume_init() })
                 }
 
                 #visibility fn get<T: trouble_host::attribute::AttributeHandle<Value = V>, V: trouble_host::types::gatt_traits::FromGatt>(&self, attribute_handle: &T) -> Result<T::Value, trouble_host::Error> {

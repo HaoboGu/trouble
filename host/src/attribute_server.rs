@@ -185,6 +185,35 @@ impl<'values, M: RawMutex, P: PacketPool, const ATT_MAX: usize, const CONN_MAX: 
         }
     }
 
+    /// Initialize an `AttributeServer` directly inside `slot`, populating its `AttributeTable`
+    /// in place so the table is never moved by value on the stack.
+    #[doc(hidden)]
+    #[inline(always)]
+    pub fn init_in_place<F, R, E>(slot: &mut core::mem::MaybeUninit<Self>, populate: F) -> Result<R, E>
+    where
+        F: FnOnce(&mut AttributeTable<'values, M, ATT_MAX>) -> Result<R, E>,
+    {
+        let ptr = slot.as_mut_ptr();
+        // SAFETY: `ptr` points to properly aligned, writable uninitialized storage for `Self`.
+        // `att_table` is initialized first; if `populate` returns `Err`, `att_table` is dropped
+        // in place so no initialized field leaks.
+        unsafe {
+            let att_ptr = core::ptr::addr_of_mut!((*ptr).att_table);
+            att_ptr.write(AttributeTable::new());
+            match populate(&mut *att_ptr) {
+                Ok(val) => {
+                    core::ptr::addr_of_mut!((*ptr).client_att_tables).write(ClientAttTables::new(&*att_ptr));
+                    core::ptr::addr_of_mut!((*ptr)._p).write(PhantomData);
+                    Ok(val)
+                }
+                Err(err) => {
+                    core::ptr::drop_in_place(att_ptr);
+                    Err(err)
+                }
+            }
+        }
+    }
+
     /// Read an attribute value with permission checks for the given connection.
     pub fn read(
         &self,
@@ -1208,5 +1237,25 @@ mod tests {
             assert_eq!(characteristic.should_notify(&conn), notify, "CCCD {cccd:02x?}");
             assert_eq!(characteristic.should_indicate(&conn), indicate, "CCCD {cccd:02x?}");
         }
+    }
+
+    #[test]
+    fn init_in_place_builds_server_and_propagates_errors() {
+        let mut slot = core::mem::MaybeUninit::<AttributeServer<'_, NoopRawMutex, DefaultPacketPool, 8, 1>>::uninit();
+        let err = AttributeServer::init_in_place(&mut slot, |_| Err::<(), _>("rejected"));
+        assert_eq!(err, Err("rejected"));
+
+        let cccd_handle = AttributeServer::init_in_place(&mut slot, |table| {
+            let mut svc = table.add_service(Service {
+                uuid: Uuid::new_short(0x1800),
+            });
+            let ch = svc
+                .add_characteristic_small(Uuid::new_short(0x2A00), [CharacteristicProp::Notify], [0u8; 2])
+                .build();
+            Ok::<_, &'static str>(ch.cccd_handle.expect("notify adds CCCD"))
+        })
+        .unwrap();
+        let server = unsafe { slot.assume_init() };
+        assert!(server.table().with_attribute(cccd_handle, |_| ()).is_some());
     }
 }
