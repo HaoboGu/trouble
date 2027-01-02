@@ -1006,7 +1006,7 @@ impl<T: AsGatt + ?Sized> Characteristic<T> {
         value: &T,
         store: bool,
     ) -> Result<(), Error> {
-        self.notify_raw(connection, value.as_gatt(), store).await
+        notify_raw(self.handle, self.cccd_handle, connection, value.as_gatt(), store).await
     }
 
     /// Send a notification to `connection` with a new `value` for the characteristic.
@@ -1022,27 +1022,7 @@ impl<T: AsGatt + ?Sized> Characteristic<T> {
         value: &[u8],
         store: bool,
     ) -> Result<(), Error> {
-        let server = connection.server;
-        if store {
-            server.set(connection.raw(), self.handle, value)?;
-        }
-
-        let cccd_handle = self.cccd_handle.ok_or(Error::NotFound)?;
-        let conn = connection.raw();
-        if !server.should_notify(conn, cccd_handle) {
-            // No reason to fail?
-            return Ok(());
-        }
-
-        self.authorize_unsolicited(connection, cccd_handle).await?;
-
-        let uns = AttUns::Notify {
-            handle: self.handle,
-            data: value,
-        };
-        let pdu = gatt::assemble(conn, crate::att::AttServer::Unsolicited(uns))?;
-        conn.send(pdu).await;
-        Ok(())
+        notify_raw(self.handle, self.cccd_handle, connection, value, store).await
     }
 
     /// Queue a notification without waiting; `OutOfMemory` if no packet or queue space, `Busy` while encryption with a bonded peer is set up.
@@ -1052,7 +1032,7 @@ impl<T: AsGatt + ?Sized> Characteristic<T> {
         value: &T,
         store: bool,
     ) -> Result<(), Error> {
-        self.try_notify_raw(connection, value.as_gatt(), store)
+        try_notify_raw(self.handle, self.cccd_handle, connection, value.as_gatt(), store)
     }
 
     /// Raw-bytes form of [`Self::try_notify`].
@@ -1062,28 +1042,7 @@ impl<T: AsGatt + ?Sized> Characteristic<T> {
         value: &[u8],
         store: bool,
     ) -> Result<(), Error> {
-        let server = connection.server;
-        if store {
-            server.set(connection.raw(), self.handle, value)?;
-        }
-
-        let cccd_handle = self.cccd_handle.ok_or(Error::NotFound)?;
-        let conn = connection.raw();
-        if !server.should_notify(conn, cccd_handle) {
-            return Ok(());
-        }
-
-        if self.unsolicited_needs_encryption(connection, cccd_handle)? {
-            #[cfg(feature = "security")]
-            conn.start_encryption()?;
-            return Err(Error::Busy);
-        }
-        let uns = AttUns::Notify {
-            handle: self.handle,
-            data: value,
-        };
-        let pdu = gatt::assemble(conn, crate::att::AttServer::Unsolicited(uns))?;
-        conn.try_send(pdu)
+        try_notify_raw(self.handle, self.cccd_handle, connection, value, store)
     }
 
     /// Check if indications should be sent to `connection` for this characteristic.
@@ -1113,7 +1072,7 @@ impl<T: AsGatt + ?Sized> Characteristic<T> {
         value: &T,
         store: bool,
     ) -> Result<(), Error> {
-        self.indicate_raw(connection, value.as_gatt(), store).await
+        indicate_raw(self.handle, self.cccd_handle, connection, value.as_gatt(), store).await
     }
 
     /// Send an indication to `connection` with a new `value` for the characteristic.
@@ -1135,39 +1094,7 @@ impl<T: AsGatt + ?Sized> Characteristic<T> {
         value: &[u8],
         store: bool,
     ) -> Result<(), Error> {
-        let server = connection.server;
-        if store {
-            server.set(connection.raw(), self.handle, value)?;
-        }
-
-        let cccd_handle = self.cccd_handle.ok_or(Error::NotFound)?;
-        let conn = connection.raw();
-        if !server.should_indicate(conn, cccd_handle) {
-            // No reason to fail?
-            return Ok(());
-        }
-
-        self.authorize_unsolicited(connection, cccd_handle).await?;
-
-        conn.acquire_indication_slot().await?;
-        let _drop = crate::host::OnDrop::new(|| conn.release_indication_slot());
-
-        let uns = AttUns::Indicate {
-            handle: self.handle,
-            data: value,
-        };
-        let pdu = gatt::assemble(conn, crate::att::AttServer::Unsolicited(uns))?;
-        conn.send(pdu).await;
-
-        match with_timeout(ATT_TRANSACTION_TIMEOUT, conn.wait_indication_confirmation()).await {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(e)) => Err(e),
-            Err(_) => {
-                warn!("[gatt] ATT transaction timeout (30s) waiting for indication confirmation, disconnecting");
-                conn.disconnect();
-                Err(Error::Timeout)
-            }
-        }
+        indicate_raw(self.handle, self.cccd_handle, connection, value, store).await
     }
 
     /// Set the value of the characteristic in the provided attribute server.
@@ -1234,42 +1161,134 @@ impl<T: AsGatt + ?Sized> Characteristic<T> {
             phantom: PhantomData,
         }
     }
+}
 
-    async fn authorize_unsolicited<P: PacketPool>(
-        &self,
-        connection: &GattConnection<'_, '_, P>,
-        cccd_handle: u16,
-    ) -> Result<(), Error> {
-        if self.unsolicited_needs_encryption(connection, cccd_handle)? {
-            #[cfg(feature = "security")]
-            {
-                connection.raw().try_enable_encryption().await?;
-                connection.server.can_write(connection.raw(), cccd_handle)?;
-            }
-        }
-        Ok(())
+async fn notify_raw<P: PacketPool>(
+    handle: u16,
+    cccd_handle: Option<u16>,
+    connection: &GattConnection<'_, '_, P>,
+    value: &[u8],
+    store: bool,
+) -> Result<(), Error> {
+    let server = connection.server;
+    if store {
+        server.set(connection.raw(), handle, value)?;
     }
 
-    /// Check CCCD write permission; `Ok(true)` means a bonded peer must be encrypted first.
-    fn unsolicited_needs_encryption<P: PacketPool>(
-        &self,
-        connection: &GattConnection<'_, '_, P>,
-        cccd_handle: u16,
-    ) -> Result<bool, Error> {
-        let conn = connection.raw();
+    let cccd_handle = cccd_handle.ok_or(Error::NotFound)?;
+    let conn = connection.raw();
+    if !server.should_notify(conn, cccd_handle) {
+        // No reason to fail?
+        return Ok(());
+    }
 
-        // Ensure encryption before sending notifications that require security
-        // (BT Core Spec Vol 3, Part C, Section 10.3.1.1: server "shall" initiate encryption)
-        // Write permission on the CCCD defines permission to receive notifications/indications
-        match connection.server.can_write(conn, cccd_handle) {
-            Ok(()) => Ok(false),
-            Err(err) => {
-                #[cfg(feature = "security")]
-                if conn.is_bonded_peer() && !conn.security_level().is_ok_and(|l| l.encrypted()) {
-                    return Ok(true);
-                }
-                Err(err.into())
+    authorize_unsolicited(connection, cccd_handle).await?;
+
+    let uns = AttUns::Notify { handle, data: value };
+    let pdu = gatt::assemble(conn, crate::att::AttServer::Unsolicited(uns))?;
+    conn.send(pdu).await;
+    Ok(())
+}
+
+fn try_notify_raw<P: PacketPool>(
+    handle: u16,
+    cccd_handle: Option<u16>,
+    connection: &GattConnection<'_, '_, P>,
+    value: &[u8],
+    store: bool,
+) -> Result<(), Error> {
+    let server = connection.server;
+    if store {
+        server.set(connection.raw(), handle, value)?;
+    }
+
+    let cccd_handle = cccd_handle.ok_or(Error::NotFound)?;
+    let conn = connection.raw();
+    if !server.should_notify(conn, cccd_handle) {
+        return Ok(());
+    }
+
+    if unsolicited_needs_encryption(connection, cccd_handle)? {
+        #[cfg(feature = "security")]
+        conn.start_encryption()?;
+        return Err(Error::Busy);
+    }
+    let uns = AttUns::Notify { handle, data: value };
+    let pdu = gatt::assemble(conn, crate::att::AttServer::Unsolicited(uns))?;
+    conn.try_send(pdu)
+}
+
+async fn indicate_raw<P: PacketPool>(
+    handle: u16,
+    cccd_handle: Option<u16>,
+    connection: &GattConnection<'_, '_, P>,
+    value: &[u8],
+    store: bool,
+) -> Result<(), Error> {
+    let server = connection.server;
+    if store {
+        server.set(connection.raw(), handle, value)?;
+    }
+
+    let cccd_handle = cccd_handle.ok_or(Error::NotFound)?;
+    let conn = connection.raw();
+    if !server.should_indicate(conn, cccd_handle) {
+        // No reason to fail?
+        return Ok(());
+    }
+
+    authorize_unsolicited(connection, cccd_handle).await?;
+
+    conn.acquire_indication_slot().await?;
+    let _drop = crate::host::OnDrop::new(|| conn.release_indication_slot());
+
+    let uns = AttUns::Indicate { handle, data: value };
+    let pdu = gatt::assemble(conn, crate::att::AttServer::Unsolicited(uns))?;
+    conn.send(pdu).await;
+
+    match with_timeout(ATT_TRANSACTION_TIMEOUT, conn.wait_indication_confirmation()).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(e)) => Err(e),
+        Err(_) => {
+            warn!("[gatt] ATT transaction timeout (30s) waiting for indication confirmation, disconnecting");
+            conn.disconnect();
+            Err(Error::Timeout)
+        }
+    }
+}
+
+async fn authorize_unsolicited<P: PacketPool>(
+    connection: &GattConnection<'_, '_, P>,
+    cccd_handle: u16,
+) -> Result<(), Error> {
+    if unsolicited_needs_encryption(connection, cccd_handle)? {
+        #[cfg(feature = "security")]
+        {
+            connection.raw().try_enable_encryption().await?;
+            connection.server.can_write(connection.raw(), cccd_handle)?;
+        }
+    }
+    Ok(())
+}
+
+/// Check CCCD write permission; `Ok(true)` means a bonded peer must be encrypted first.
+fn unsolicited_needs_encryption<P: PacketPool>(
+    connection: &GattConnection<'_, '_, P>,
+    cccd_handle: u16,
+) -> Result<bool, Error> {
+    let conn = connection.raw();
+
+    // Ensure encryption before sending notifications that require security
+    // (BT Core Spec Vol 3, Part C, Section 10.3.1.1: server "shall" initiate encryption)
+    // Write permission on the CCCD defines permission to receive notifications/indications
+    match connection.server.can_write(conn, cccd_handle) {
+        Ok(()) => Ok(false),
+        Err(err) => {
+            #[cfg(feature = "security")]
+            if conn.is_bonded_peer() && !conn.security_level().is_ok_and(|l| l.encrypted()) {
+                return Ok(true);
             }
+            Err(err.into())
         }
     }
 }

@@ -820,7 +820,17 @@ impl<'values, M: RawMutex, P: PacketPool, const ATT_MAX: usize, const CONN_MAX: 
         value_handle: u16,
         data: &T,
     ) -> Result<(), Error> {
-        self.att_table.write(value_handle, 0, data.as_gatt())?;
+        self.write_and_notify_raw(stack, value_handle, data.as_gatt()).await
+    }
+
+    #[cfg(feature = "gatt")]
+    async fn write_and_notify_raw<C: crate::Controller>(
+        &self,
+        stack: &crate::Stack<'_, C, P>,
+        value_handle: u16,
+        data: &[u8],
+    ) -> Result<(), Error> {
+        self.att_table.write(value_handle, 0, data)?;
 
         // Check if the next handle is a CCCD
         let cccd_handle = value_handle + 1;
@@ -830,7 +840,7 @@ impl<'values, M: RawMutex, P: PacketPool, const ATT_MAX: usize, const CONN_MAX: 
             return Ok(());
         }
 
-        self.notify(stack, value_handle, data).await
+        self.notify_raw(stack, value_handle, data).await
     }
 
     /// Send notifications/indications to all connected peers that have subscribed
@@ -846,6 +856,16 @@ impl<'values, M: RawMutex, P: PacketPool, const ATT_MAX: usize, const CONN_MAX: 
         value_handle: u16,
         data: &T,
     ) -> Result<(), Error> {
+        self.notify_raw(stack, value_handle, data.as_gatt()).await
+    }
+
+    #[cfg(feature = "gatt")]
+    async fn notify_raw<C: crate::Controller>(
+        &self,
+        stack: &crate::Stack<'_, C, P>,
+        value_handle: u16,
+        data: &[u8],
+    ) -> Result<(), Error> {
         // Check if the next handle is a CCCD
         let cccd_handle = value_handle + 1;
         if self.att_table.uuid(cccd_handle)
@@ -854,7 +874,6 @@ impl<'values, M: RawMutex, P: PacketPool, const ATT_MAX: usize, const CONN_MAX: 
             return Err(Error::InvalidValue);
         }
 
-        let data = data.as_gatt();
         for conn in stack.connections() {
             if self.should_indicate(&conn, cccd_handle) {
                 let uns = att::AttUns::Indicate {
