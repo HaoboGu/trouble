@@ -457,6 +457,7 @@ impl<M: RawMutex, const MAX: usize> Default for AttributeTable<'_, M, MAX> {
 
 impl<'d, M: RawMutex, const MAX: usize> AttributeTable<'d, M, MAX> {
     /// Create a new GATT table.
+    #[inline(always)]
     pub fn new() -> Self {
         Self {
             inner: Mutex::new(RefCell::new(InnerTable { attributes: Vec::new() })),
