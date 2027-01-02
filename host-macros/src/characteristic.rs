@@ -237,6 +237,8 @@ pub struct CharacteristicArgs {
     pub cfg: Option<syn::Attribute>,
     pub properties: PropertiesArgs,
     pub permissions: PermissionArgs,
+    /// When true, the characteristic has no backing value buffer in the attribute table.
+    pub unbacked: bool,
 }
 
 /// Check if this bool type has been specified more than once.
@@ -284,6 +286,7 @@ impl CharacteristicArgs {
         let mut permissions: Option<PermissionArgs> = None;
         let mut default_value: Option<syn::Expr> = None;
         let mut write_without_response: Option<bool> = None;
+        let mut unbacked: Option<bool> = None;
         attribute.parse_nested_meta(|meta| {
             match meta.path.get_ident().ok_or(meta.error("no ident"))?.to_string().as_str() {
                 "uuid" => check_multi(&mut uuid, "uuid", &meta, parse_uuid(&meta)?)?,
@@ -292,6 +295,7 @@ impl CharacteristicArgs {
                 "notify" => check_multi(&mut notify, "notify", &meta, true)?,
                 "indicate" => check_multi(&mut indicate, "indicate", &meta, true)?,
                 "write_without_response" => check_multi(&mut write_without_response, "write_without_response", &meta, true)?,
+                "unbacked" => check_multi(&mut unbacked, "unbacked", &meta, true)?,
                 "value" => {
                     let value = meta
                         .value()
@@ -307,11 +311,19 @@ impl CharacteristicArgs {
                 other => return Err(
                     meta.error(
                         format!(
-                            "Unsupported characteristic property: '{other}'.\nSupported properties are:\nuuid, read, write, write_without_response, notify, indicate, value, or permissions\n"
+                            "Unsupported characteristic property: '{other}'.\nSupported properties are:\nuuid, read, write, write_without_response, notify, indicate, unbacked, value, or permissions\n"
                         ))),
             };
             Ok(())
         })?;
+
+        let unbacked = unbacked.unwrap_or_default();
+        if unbacked && default_value.is_some() {
+            return Err(syn::Error::new_spanned(
+                attribute,
+                "Unbacked characteristics cannot have a default 'value'",
+            ));
+        }
 
         let properties = PropertiesArgs {
             read: read.unwrap_or_default(),
@@ -333,6 +345,7 @@ impl CharacteristicArgs {
             default_value,
             properties,
             permissions,
+            unbacked,
         })
     }
 }
@@ -416,5 +429,17 @@ impl DescriptorArgs {
             ty,
             permissions,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unbacked_rejects_default_value() {
+        let attr: syn::Attribute = syn::parse_quote!(#[characteristic(uuid = "2a39", notify, unbacked, value = 1)]);
+        let err = CharacteristicArgs::parse(&attr).unwrap_err();
+        assert!(err.to_string().contains("default 'value'"), "{err}");
     }
 }

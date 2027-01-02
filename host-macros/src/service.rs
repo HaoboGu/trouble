@@ -221,6 +221,35 @@ impl ServiceBuilder {
         ));
     }
 
+    /// Construct instructions for adding an unbacked characteristic without attribute table storage.
+    fn construct_characteristic_unbacked(&mut self, characteristic: Characteristic) {
+        let (code_descriptors, named_descriptors) = self.build_descriptors(&characteristic);
+        let char_name = format_ident!("{}", characteristic.name);
+        let ty = characteristic.ty;
+        let properties = set_properties(&characteristic.args.properties);
+        let permissions = &characteristic.args.permissions;
+        let uuid = characteristic.args.uuid;
+
+        let cfg_attr = characteristic.args.cfg.as_ref().into_iter();
+        self.code_build_chars.extend(quote_spanned! {characteristic.span=>
+            #(#cfg_attr)*
+            let (#char_name, #(#named_descriptors),*) = {
+                let mut builder = service
+                    .add_characteristic_unbacked::<#ty, _, _>(#uuid, [#(#properties),*])
+                    #permissions;
+                #code_descriptors
+
+                (builder.build(), #(#named_descriptors),*)
+            };
+        });
+
+        let cfg_attr = characteristic.args.cfg.as_ref().into_iter();
+        self.code_struct_init.extend(quote_spanned!(characteristic.span=>
+            #(#cfg_attr)*
+            #char_name,
+        ));
+    }
+
     /// Consume the lists of fields and fields marked as characteristics and prepare the code to add them to the service
     /// by generating the macro blueprints for any methods, fields, and static storage required.
     pub fn process_characteristics_and_fields(
@@ -246,13 +275,15 @@ impl ServiceBuilder {
 
             let mut ty = &ch.ty;
             let mut ro = false;
-            if let syn::Type::Reference(type_ref) = ty {
-                if ch.args.permissions.is_read_only()
-                    && type_ref.mutability.is_none()
-                    && type_ref.lifetime.as_ref().is_some_and(|lt| lt.ident == "static")
-                {
-                    ty = &type_ref.elem;
-                    ro = true;
+            if !ch.args.unbacked {
+                if let syn::Type::Reference(type_ref) = ty {
+                    if ch.args.permissions.is_read_only()
+                        && type_ref.mutability.is_none()
+                        && type_ref.lifetime.as_ref().is_some_and(|lt| lt.ident == "static")
+                    {
+                        ty = &type_ref.elem;
+                        ro = true;
+                    }
                 }
             }
 
@@ -274,7 +305,9 @@ impl ServiceBuilder {
 
             self.increment_attributes(&ch.args.properties);
 
-            if ro {
+            if ch.args.unbacked {
+                self.construct_characteristic_unbacked(ch);
+            } else if ro {
                 self.construct_characteristic_ro(ch);
             } else {
                 self.construct_characteristic_static(ch);

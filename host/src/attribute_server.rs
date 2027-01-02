@@ -125,13 +125,15 @@ impl<M: RawMutex, P: PacketPool, const ATT_MAX: usize, const CONN_MAX: usize> se
     fn get(&self, connection: &Connection<'_, P>, att_handle: u16, buf: &mut [u8]) -> Result<usize, Error> {
         self.att_table
             .with_attribute(att_handle, |att| {
-                if matches!(att.data, AttributeData::ClientSpecific { .. }) {
+                if matches!(att.data, AttributeData::Unbacked) {
+                    Err(Error::NotSupported)
+                } else if matches!(att.data, AttributeData::ClientSpecific { .. }) {
                     self.client_att_tables
                         .read(&ClientIdentity::from_connection(connection), att_handle, 0, buf)
+                        .map_err(Into::into)
                 } else {
-                    att.read(0, buf)
+                    att.read(0, buf).map_err(Into::into)
                 }
-                .map_err(Into::into)
             })
             .unwrap_or(Err(Error::NotFound))
     }
@@ -139,7 +141,9 @@ impl<M: RawMutex, P: PacketPool, const ATT_MAX: usize, const CONN_MAX: usize> se
     fn set(&self, connection: &Connection<'_, P>, att_handle: u16, input: &[u8]) -> Result<(), Error> {
         self.att_table
             .with_attribute_mut(att_handle, |att| {
-                if !att.data.is_variable_len() && att.data.capacity() != input.len() {
+                if matches!(att.data, AttributeData::Unbacked) {
+                    Err(Error::NotSupported)
+                } else if !att.data.is_variable_len() && att.data.capacity() != input.len() {
                     Err(Error::UnexpectedDataLength {
                         expected: att.data.capacity(),
                         actual: input.len(),

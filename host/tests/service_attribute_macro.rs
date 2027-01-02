@@ -14,6 +14,15 @@ struct CustomService {
     non_characteristic_field: u8,
 }
 
+#[gatt_service(uuid = "7e721cf1-b1df-42a1-bb5f-6a1028c793b0")]
+struct UnbackedService {
+    #[characteristic(uuid = "2a39", notify, unbacked)]
+    stream_vec: heapless::Vec<u8, 244>,
+    #[descriptor(uuid = "2908", read, value = [0u8, 1u8])]
+    #[characteristic(uuid = "2a3a", notify, unbacked, permissions(encrypted))]
+    stream_raw: [u8],
+}
+
 #[tokio::test]
 async fn gatt_service_derive() {
     let mut table: AttributeTable<NoopRawMutex, 10> = AttributeTable::new();
@@ -25,4 +34,23 @@ async fn gatt_service_derive() {
     let _characteristic_short_uuid = service.short_uuid;
     let _characteristic_long_uuid = service.long_uuid;
     let _notify = service.notify;
+}
+
+#[tokio::test]
+async fn gatt_service_unbacked_allocates_no_static_cell() {
+    // Constructing the service twice would panic on `StaticCell::init` if a
+    // backing buffer were allocated for the 244-byte `heapless::Vec`.
+    for _ in 0..2 {
+        let mut table: AttributeTable<NoopRawMutex, 16> = AttributeTable::new();
+        let service = UnbackedService::new(&mut table);
+
+        assert_eq!(table.get(&service.stream_vec), Err(Error::NotSupported));
+        assert_eq!(
+            table.set(&service.stream_vec, &heapless::Vec::new()),
+            Err(Error::NotSupported)
+        );
+        assert_eq!(table.set(&service.stream_raw, &[][..]), Err(Error::NotSupported));
+        assert!(service.stream_vec.cccd_handle.is_some());
+        assert!(service.stream_raw.cccd_handle.is_some());
+    }
 }
